@@ -352,8 +352,8 @@ Authorization: Bearer <token>
 
 | 字段 | 类型 | 行为 |
 |------|------|------|
-| `title` | string | trim + 压缩空白；空串 → 400 `Title cannot be empty`；截断至 **40** 字（尾部 `…`） |
-| `pinned` | boolean | `true`/`false` 写入 `pinned` 列（1/0）；不更新 `updated_at` |
+| `title` | string | trim + 压缩空白；空串 → 400 `Title cannot be empty`；截断至 **40** 字（尾部 `…`）；**不更新** `updated_at` |
+| `pinned` | boolean | `true`/`false` 写入 `pinned` 列（1/0）；**不更新** `updated_at` |
 
 两者都缺 → 400 `Nothing to update`；会话不存在 → 404。成功响应：
 
@@ -397,7 +397,7 @@ Authorization: Bearer <token>
 | 回退 | Nominatim `/reverse`（`zoom=10`，User-Agent 见 `NOMINATIM_USER_AGENT`） |
 | 城市归一 | 去掉「市/地区/特别行政区」后缀；若干繁体字转简体；空则 `"当前位置"` |
 | 超时 | 外网请求统一 `8000ms`（`FETCH_TIMEOUT_MS`） |
-| 评测 | `dryTools` 时返回固定「模拟城市」，不打外网 |
+| dryTools | **本路由不传** `dryTools`，始终打外网。桩数据仅在 TravelAgent / eval 传入 `dryTools` 时生效（见「Agent 与工具」） |
 
 错误：
 
@@ -758,7 +758,7 @@ volumes:
 | chat 有坐标无城市 | 前端反查失败或未传 `city`；服务端二次逆地理也会 soft-fail，对话仍继续 |
 | 规划列表空但刚生成过 | `done` 无 `id`：缺 `X-Client-Id` 或 `persistPlan` 落库异常（看服务端日志） |
 | 会话 PATCH 400 | 确认 body 有 `title` 字符串或 `pinned` 布尔；标题勿全空白 |
-| 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；置顶本身不刷新 `updated_at` |
+| 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；PATCH 改 `title` / `pinned` 均不刷新 `updated_at` |
 | `/me` 401 `Unauthorized` | 缺 Bearer；`Invalid or expired token` 则密钥变了或已过期 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |

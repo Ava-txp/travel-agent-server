@@ -180,14 +180,14 @@ npm start            # 生产：node dist/index.js
 ### 4. 评测
 
 ```bash
-npm run eval              # 默认 EVAL_DRY_TOOLS=1：工具打桩，无需外网天气/地理 API
-EVAL_DRY_TOOLS=0 npm run eval   # 真实调用工具（需外网）
+npm run eval                         # package.json 固定 EVAL_DRY_TOOLS=1：工具打桩，无需外网天气/地理 API
+EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网）
 ```
 
 - 用例：`evals/travel-agent.eval.json`
 - 脚本：`scripts/run-eval.ts` → 调 `travelService.chat`，汇总 pass/fail；任一例失败则 `exitCode=1`
 - 仍需要可用的主模型配置（`.env` 中 `MODEL_PROVIDER` / API Key 等）
-- `EVAL_DRY_TOOLS`：未设或非 `0` 时工具打桩；仅 `EVAL_DRY_TOOLS=0` 走真实外网工具
+- `EVAL_DRY_TOOLS`：脚本内 `!== "0"` 即打桩。**`npm run eval` 在脚本串里写死了 `EVAL_DRY_TOOLS=1`**，会覆盖外层 `EVAL_DRY_TOOLS=0 npm run eval`；要打真实工具请直接跑 `EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts`
 
 用例字段（`EvalCase`）：
 
@@ -327,7 +327,7 @@ Authorization: Bearer <token>
 
 | 接口 | 约束 |
 |------|------|
-| `/recommend` | 缺 `city`/`budget`/`days` → **400 JSON**（尚未进 SSE）。`days` 不在 1–30 或 `budget` 小于 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`） |
+| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy `0`**）→ **400 JSON**（尚未进 SSE）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
 | `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`，非 `image`/缺 id 项丢弃（不因此 400）；须属当前 owner；未知 `sceneHint` 静默忽略为 `null` |
 | `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图） |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
@@ -415,7 +415,7 @@ Authorization: Bearer <token>
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `lat` / `lon` | number | 必填（否则丢弃 `location`） |
-| `accuracy` | number? | 浏览器精度（米）；有限数字才保留 |
+| `accuracy` | number? | 浏览器精度（米）；仅 `typeof === "number"` 时保留（**含 `NaN` / `Infinity`**；与 lat/lon 的 `Number.isFinite` 不同） |
 | `city` / `displayName` | string? | 非空 trim 后注入；可由前端逆地理预填 |
 
 服务端软失败路径（`travelAgent.ts`）：若只有坐标、没有 `city`，会再调一次 `reverseGeocode`；失败只 `console.warn`，仍用裸坐标继续对话（天气工具等可凭 lat/lon 工作）。前端反查失败同理——可只传坐标。
@@ -738,11 +738,11 @@ volumes:
 | 多图分类不准 | `classifyScene` 只看第一张；管线抽取可再看多图 |
 | 登录后合并计数为 0 | body 未带与匿名期相同的 `clientId`；或匿名侧本无会话/规划 |
 | 登录后旧图 Invalid attachment | 上传不参与登录合并；重新上传后再发 |
-| 评测大量 FAIL / 退出码 1 | 查模型 Key；`requireRag` 用例需 `data/knowledge` 有内容（内置六城 md）；默认 dryTools，设 `EVAL_DRY_TOOLS=0` 才打真实天气/地理 |
+| 评测大量 FAIL / 退出码 1 | 查模型 Key；`requireRag` 用例需 `data/knowledge` 有内容（内置六城 md）；`npm run eval` 固定 dryTools；真实工具用 `EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts` |
 | dryTools 下城市像「模拟城市」/「模拟坐标」 | 预期：无网桩数据；六城有固定坐标，其它 query 走模拟 |
 | 上传图可打开但 chat 报 Invalid attachment | `GET /uploads/files/:id` 不校验归属；chat 引用须属当前 owner |
-| `/recommend` 立刻 400 JSON | 缺 `city` / `budget` / `days`，尚未进入 SSE |
-| `/recommend` 已开流但立刻 SSE error（天数/预算） | 缺字段才是 400；范围错误发生在 `stage` 之后 |
+| `/recommend` 立刻 400 JSON | 缺 `city` / `budget` / `days`（含 `0`），尚未进入 SSE |
+| `/recommend` 已开流但立刻 SSE error（天数/预算） | 缺字段/`0` 才是 400；数值越界发生在 `stage` 之后；`NaN` 不会触发该 SSE error |
 | 规划 `RATE_LIMITED` | 上游 LLM 限流；`retryAfter` 缺省 12s，前端倒计时后再试 |
 | 规划 `PARSE_FAILED` | 模型输出非预期 JSON；重试或检查主模型是否适合结构化输出 |
 | 规划中止后无 `done` 且无记录 | 预期：abort 不落库；仅当次已收事件留在客户端 |

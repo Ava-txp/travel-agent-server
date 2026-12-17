@@ -188,6 +188,7 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 - 脚本：`scripts/run-eval.ts` → 调 `travelService.chat`，汇总 pass/fail；任一例失败则 `exitCode=1`
 - 仍需要可用的主模型配置（`.env` 中 `MODEL_PROVIDER` / API Key 等）
 - `EVAL_DRY_TOOLS`：脚本内 `!== "0"` 即打桩。**`npm run eval` 在脚本串里写死了 `EVAL_DRY_TOOLS=1`**，会覆盖外层 `EVAL_DRY_TOOLS=0 npm run eval`；要打真实工具请直接跑 `EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts`
+- **勿写入服务进程 `.env`**：`TravelAgent` 在路由未传 `dryTools` 时默认读 `process.env.EVAL_DRY_TOOLS === "1"`，会把线上/本地 `/chat` 的天气与地理工具打成桩；评测只在 eval 命令里设该变量即可
 
 用例字段（`EvalCase`）：
 
@@ -613,7 +614,7 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 
 ## Agent 与工具
 
-对话由 `TravelAgent` 编排（`createTravelTools`），工具结果统一为 JSON 字符串：`{ ok: true, data }` 或 `{ ok: false, tool, error }`。`EVAL_DRY_TOOLS=1` / `dryTools` 时天气与地理走桩数据。主模型工具轮上限 **`MAX_TOOL_ROUNDS = 3`**，超限后不再绑工具做最终流式回答；Vision 直答路径从不绑定工具。
+对话由 `TravelAgent` 编排（`createTravelTools`），工具结果统一为 JSON 字符串：`{ ok: true, data }` 或 `{ ok: false, tool, error }`。`dryTools` 显式传入，或进程环境 `EVAL_DRY_TOOLS=1`（路由未传时的默认）时，天气与地理走桩数据——**不要把该变量写进服务 `.env`**，否则 `/chat` 会静默打桩而 `GET /location/reverse` 仍打外网。主模型工具轮上限 **`MAX_TOOL_ROUNDS = 3`**，超限后不再绑工具做最终流式回答；Vision 直答路径从不绑定工具。
 
 | 工具 | 参数（Zod） | 行为要点 |
 |------|-------------|----------|
@@ -740,6 +741,7 @@ volumes:
 | 登录后旧图 Invalid attachment | 上传不参与登录合并；重新上传后再发 |
 | 评测大量 FAIL / 退出码 1 | 查模型 Key；`requireRag` 用例需 `data/knowledge` 有内容（内置六城 md）；`npm run eval` 固定 dryTools；真实工具用 `EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts` |
 | dryTools 下城市像「模拟城市」/「模拟坐标」 | 预期：无网桩数据；六城有固定坐标，其它 query 走模拟 |
+| 本地 `/chat` 天气/地理像桩、但 `/location/reverse` 正常 | 查服务进程是否误设 `EVAL_DRY_TOOLS=1`（`TravelAgent` 默认读该环境变量）；从 `.env` 去掉后重启 |
 | 上传图可打开但 chat 报 Invalid attachment | `GET /uploads/files/:id` 不校验归属；chat 引用须属当前 owner |
 | `/recommend` 立刻 400 JSON | 缺 `city` / `budget` / `days`（含 `0`），尚未进入 SSE |
 | `/recommend` 已开流但立刻 SSE error（天数/预算） | 缺字段/`0` 才是 400；数值越界发生在 `stage` 之后；`NaN` 不会触发该 SSE error |

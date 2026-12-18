@@ -455,6 +455,12 @@ Authorization: Bearer <token>
 
 另会尽量 `flushHeaders()`，并在每次 `write` 后调用 `res.flush()`（若存在）。**当前未挂 compression 等缓冲中间件**，该调用是防御性的；真正防缓冲靠上面的响应头与反代配置。客户端已断开（`writableEnded` / `destroyed` / 非 `writable`）时不再写入。客户端断开时会 `AbortController.abort()` 取消 LLM。
 
+**`/chat` 首包时机（易误判为挂起）**：与 `/recommend` 不同——
+
+1. **开 SSE 之前**：`routes/travel.ts` 先 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。
+2. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。
+3. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在摘要或逆地理/管线，再查模型流。
+
 **无 `TIMEOUT` SSE `code`**：`llmErrors.isTimeoutError` 已实现（识别 408/504 与 timeout 文案），但 **chat / recommend 路由均未调用**；超时通常表现为客户端 abort、外网工具抛错原文，或归入通用 `error.message` / `RATE_LIMITED`，不要期待 `code: "TIMEOUT"`。
 
 **`/chat` 中止语义**：客户端断开后，若已有非空助手文本，仍可能 `addMessage` 落库部分回复；响应直接 `end`，**不再发 `done` / `error`**。前端应保留已展示 partial，勿当成协议错误。
@@ -666,7 +672,7 @@ tags: 故宫,长城,颐和园
 
 ## 上下文窗口（Token 预算）
 
-对话在进入 Agent 前会走 `prepareChatContext`（`src/utils/contextWindow.ts`）：
+对话在进入 Agent 前会走 `prepareChatContext`（`src/utils/contextWindow.ts`）。调用点在 `routes/travel.ts` 的 **`createStreamResponse` 之前**：摘要 LLM 会挡住整次 `/chat` 的首字节（见上文「`/chat` 首包时机」）。
 
 1. **条数预截断**：路由侧 `listRecentMessages` 先取最多 **40** 条候选（`Math.max(MAX_CHAT_HISTORY, 40)`；`MAX_CHAT_HISTORY` 常量默认 20）
 2. **启发式 Token 估算**（中英混合，见 `src/utils/tokenCounter.ts`；**非 tiktoken**，误差约 ±20%，计费以服务商为准）：
@@ -674,7 +680,7 @@ tags: 故宫,长城,颐和园
    - 其它（拉丁 / 数字 / 符号）：约 **0.25 token / 字**（≈ 4 chars / token）
    - `estimateMessageTokens` = `estimateTokens(content) + estimateTokens(role) + 4`（role / 分隔符粗开销）
 3. **滑动窗口**：从最新消息向前填满输入预算；当前用户消息单独占预算
-4. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`
+4. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）
 
 输入预算公式：
 
@@ -763,6 +769,7 @@ volumes:
 | 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；PATCH 改 `title` / `pinned` 均不刷新 `updated_at` |
 | `/me` 401 `Unauthorized` | 缺 Bearer；`Invalid or expired token` 则密钥变了或已过期 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
+| `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |
 | better-sqlite3 本地编译失败 | 需本机 Python / make / g++；Docker 构建已在 builder 阶段安装 |
 | 数据卷丢库 | 确认挂载了 `/app/data`（含 `chat.db` / `plans.db` / `uploads`） |

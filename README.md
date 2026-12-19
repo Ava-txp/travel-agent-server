@@ -457,9 +457,10 @@ Authorization: Bearer <token>
 
 **`/chat` 首包时机（易误判为挂起）**：与 `/recommend` 不同——
 
-1. **开 SSE 之前**：`routes/travel.ts` 先 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。
-2. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。
-3. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在摘要或逆地理/管线，再查模型流。
+1. **开 SSE 之前的落库**：在 `prepareChatContext` / `createStreamResponse` 之前，路由已 `createConversation`（若新会话）并 `addMessage` 写入**用户消息**；首条用户消息还会 `void summarizeTitle(...)` 异步改标题。客户端若在摘要阶段就断开，**用户回合（乃至空会话）仍可能已落库**，标题摘要也可能继续跑完。
+2. **开 SSE 之前的阻塞**：随后 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。
+3. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后 LLM/场景管线会 abort，但这次逆地理仍可能再跑满约 8s。场景管线与后续 LLM 流会尊重 `signal`。
+4. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在摘要或逆地理/管线，再查模型流。
 
 **无 `TIMEOUT` SSE `code`**：`llmErrors.isTimeoutError` 已实现（识别 408/504 与 timeout 文案），但 **chat / recommend 路由均未调用**；超时通常表现为客户端 abort、外网工具抛错原文，或归入通用 `error.message` / `RATE_LIMITED`，不要期待 `code: "TIMEOUT"`。
 
@@ -635,7 +636,7 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 
 ## 知识库（RAG）
 
-路径：`data/knowledge/*.md`。启动时（及 Docker entrypoint seed 后）按文件加载；按 `##` 二级标题切成 chunk，进程内缓存（改文件后需重启或 `loadKnowledgeChunks(true)`）。
+路径：`data/knowledge/*.md`。进程**不会**在启动时预加载；首次 `retrieveKnowledge`（对话 RAG 注入或 `search_*` 工具）才调用 `loadKnowledgeChunks()` 读盘，之后进程内缓存。Docker entrypoint 仅负责空 volume 时 seed 文件到磁盘，不触发加载。按 `##` 二级标题切成 chunk；改文件后需重启进程或调用 `loadKnowledgeChunks(true)` 才能看到更新。
 
 仓库内置 seed（与 `extractCityHint` 六城对齐；Docker `knowledge-seed` 同源）：
 
@@ -770,6 +771,8 @@ volumes:
 | `/me` 401 `Unauthorized` | 缺 Bearer；`Invalid or expired token` 则密钥变了或已过期 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |
+| 断连后库里多了用户消息 / 空会话 | 预期：用户消息在开 SSE 前已落库；摘要阶段断开不会回滚。可在会话列表清理，或接受「只发未回」记录 |
+| 断连后服务端仍短暂出站逆地理 | 预期：软 `reverseGeocode` 不绑 AbortSignal，最多再耗约 8s；与 LLM abort 独立 |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |
 | better-sqlite3 本地编译失败 | 需本机 Python / make / g++；Docker 构建已在 builder 阶段安装 |
 | 数据卷丢库 | 确认挂载了 `/app/data`（含 `chat.db` / `plans.db` / `uploads`） |

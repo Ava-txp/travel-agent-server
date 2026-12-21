@@ -213,6 +213,8 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 
 查询规则（`chatStore` / `planStore` / `uploadStore`）：**有 `userId` 按用户查；否则按 `clientId` 且 `user_id IS NULL`**。登录/注册若 body 带 `clientId`，会把该匿名会话与规划 `UPDATE` 到正式 `user_id`（返回 `mergedConversations` / `mergedPlans`）。
 
+**过期 / 错误 Bearer 的切片后果**：旅行域 `optionalAuth` 对无效 Token **不 401**，`resolveOwner.userId` 变为 `null`，同一 `X-Client-Id` 也会改查「匿名切片」（`user_id IS NULL`）。登录合并后的会话/规划/上传会**看起来像空列表**；新写入则落成匿名行。密钥轮换或 Token 过期时若前端未清会话，易误判为「数据丢了」——先核 `/api/auth/me` 是否仍 200。
+
 例外：`POST /recommend` 不强制 `X-Client-Id`；有则落库并在 `done` 带 `id`，无则只流式返回不持久化。
 
 ### 鉴权中间件与 JWT
@@ -222,7 +224,9 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 | `optionalAuth` | 有合法 Bearer 则挂 `req.user`；无效 / 缺省继续匿名（不 401） |
 | `requireAuth` | 缺 Token → `401 Unauthorized`；无效/过期 → `401 Invalid or expired token` |
 
-JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后挂到中间件的 `AuthUser` 仅 `{ id, account }`（无 nickname）。`JWT_EXPIRES_IN` 默认 `7d`；未设 `JWT_SECRET` 时签发/校验会抛错（auth 路由实际不可用）。旅行域走 `optionalAuth`；仅 `GET /api/auth/me` 强制 `requireAuth`。登录/注册/`/me` 响应里的 `user` 才是完整公开资料 `{ id, account, nickname, createdAt }`——勿把 JWT claims 与 API `user` 混为一谈。
+JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后挂到中间件的 `AuthUser` 仅 `{ id, account }`（无 nickname）。`JWT_EXPIRES_IN` 默认 `7d`。未设 `JWT_SECRET` 时：`signAccessToken` **抛错**（登录/注册不可用）；`verifyAccessToken` 的 `catch` 吞掉 `getJwtSecret` 抛错后返回 `null`（表现为匿名或 `requireAuth` 401，而不是校验路径再抛一次）。旅行域走 `optionalAuth`；仅 `GET /api/auth/me` 强制 `requireAuth`。登录/注册/`/me` 响应里的 `user` 才是完整公开资料 `{ id, account, nickname, createdAt }`——勿把 JWT claims 与 API `user` 混为一谈。
+
+应用层**没有**通用限流中间件：注册 / 登录 / 上传 / chat REST 不设 QPS 门槛；仅 `/recommend` 把上游 LLM **429** 映射为 SSE `RATE_LIMITED`（见下文）。需要防刷时靠网关 / 反代，勿以为业务代码已限流。
 
 ### 统一错误处理
 
@@ -459,12 +463,14 @@ Authorization: Bearer <token>
 
 1. **开 SSE 之前的落库**：在 `prepareChatContext` / `createStreamResponse` 之前，路由已 `createConversation`（若新会话）并 `addMessage` 写入**用户消息**；首条用户消息还会 `void summarizeTitle(...)` 异步改标题。客户端若在摘要阶段就断开，**用户回合（乃至空会话）仍可能已落库**，标题摘要也可能继续跑完。
 2. **开 SSE 之前的阻塞**：随后 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。
-3. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后 LLM/场景管线会 abort，但这次逆地理仍可能再跑满约 8s。场景管线与后续 LLM 流会尊重 `signal`。
+3. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后场景管线与后续 LLM 流会尊重 `signal` 并 abort，但这次逆地理仍可能再跑满约 8s。
 4. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在摘要或逆地理/管线，再查模型流。
 
 **无 `TIMEOUT` SSE `code`**：`llmErrors.isTimeoutError` 已实现（识别 408/504 与 timeout 文案），但 **chat / recommend 路由均未调用**；超时通常表现为客户端 abort、外网工具抛错原文，或归入通用 `error.message` / `RATE_LIMITED`，不要期待 `code: "TIMEOUT"`。
 
 **`/chat` 中止语义**：客户端断开后，若已有非空助手文本，仍可能 `addMessage` 落库部分回复；响应直接 `end`，**不再发 `done` / `error`**。前端应保留已展示 partial，勿当成协议错误。
+
+**工具出站 HTTP 也不绑聊天 `AbortSignal`**：`src/agent/tools.ts` 的 `fetchJson`（天气 / 地理编码 / 工具内逆地理）自建 8s `AbortController`，并**覆盖**传入的 `signal`。客户端断连后，若模型已进入工具轮，这些外网请求仍可能再跑满约 8s；与软逆地理同类，勿误判为 LLM 未 abort。
 
 **工具轮 SSE**：出现 `tool_call` 后本轮不再向客户端推正文；确认进入工具调用后会 **清空** `fullText` 再跑工具并流式最终答。客户端可能短暂见过工具前 preamble，但 `done`/落库以工具后文本为准。若 `success === false` 且已有助手文本，仍可能先落库再发 SSE `error`（无 `done`）。
 
@@ -769,10 +775,12 @@ volumes:
 | 会话 PATCH 400 | 确认 body 有 `title` 字符串或 `pinned` 布尔；标题勿全空白 |
 | 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；PATCH 改 `title` / `pinned` 均不刷新 `updated_at` |
 | `/me` 401 `Unauthorized` | 缺 Bearer；`Invalid or expired token` 则密钥变了或已过期 |
+| 登录后会话 / 规划突然变空 | Token 过期或 `JWT_SECRET` 变更后旅行域不 401，静默按匿名切片查；核 `/me` 与本地 Token，重新登录后再看 `user_id` 侧数据 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |
 | 断连后库里多了用户消息 / 空会话 | 预期：用户消息在开 SSE 前已落库；摘要阶段断开不会回滚。可在会话列表清理，或接受「只发未回」记录 |
-| 断连后服务端仍短暂出站逆地理 | 预期：软 `reverseGeocode` 不绑 AbortSignal，最多再耗约 8s；与 LLM abort 独立 |
+| 断连后服务端仍短暂出站逆地理 / 天气 | 预期：软 `reverseGeocode` 与工具 `fetchJson` 均不绑聊天 AbortSignal，最多再耗约 8s；与 LLM abort 独立 |
+| 注册/登录被刷却无限流 | 预期：应用层无通用限流；仅 `/recommend` 映射上游 429；需在网关加限流 |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |
 | better-sqlite3 本地编译失败 | 需本机 Python / make / g++；Docker 构建已在 builder 阶段安装 |
 | 数据卷丢库 | 确认挂载了 `/app/data`（含 `chat.db` / `plans.db` / `uploads`） |

@@ -333,7 +333,7 @@ Authorization: Bearer <token>
 | 接口 | 约束 |
 |------|------|
 | `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy `0`**）→ **400 JSON**（尚未进 SSE）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
-| `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`，非 `image`/缺 id 项丢弃（不因此 400）；须属当前 owner；未知 `sceneHint` 静默忽略为 `null` |
+| `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null` |
 | `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图） |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
@@ -357,7 +357,7 @@ Authorization: Bearer <token>
 
 | 字段 | 类型 | 行为 |
 |------|------|------|
-| `title` | string | trim + 压缩空白；空串 → 400 `Title cannot be empty`；截断至 **40** 字（尾部 `…`）；**不更新** `updated_at` |
+| `title` | string | trim + 压缩空白；空串 → 400 `Title cannot be empty`；超长时 `slice(0, 40) + "…"`（落库最长 **41** 字符）；**不更新** `updated_at` |
 | `pinned` | boolean | `true`/`false` 写入 `pinned` 列（1/0）；**不更新** `updated_at` |
 
 两者都缺 → 400 `Nothing to update`；会话不存在 → 404。成功响应：
@@ -366,7 +366,7 @@ Authorization: Bearer <token>
 { "status": "ok", "data": { "id": "...", "title": "...", "pinned": true, "updatedAt": 0 } }
 ```
 
-说明：首轮自动生成标题走 `truncateTitle` 默认上限 **20** 字；手动重命名上限 **40** 字。`POST /conversations` 默认标题为「新对话」，响应不含 `pinned`（恒为未置顶）。
+说明：首轮自动生成标题走 `truncateTitle` 默认上限 **20** 字；手动重命名上限参数为 **40**（超长落库为 40 字 + `…`）。`POST /conversations` 默认标题为「新对话」，响应不含 `pinned`（恒为未置顶）。
 
 `GET /conversations/:id` 详情（`ConversationDetail`）含 `id` / `title` / `createdAt` / `updatedAt` / `messages[]`（`attachments?` / `sceneHint?`），**不含 `pinned`**。
 
@@ -377,6 +377,7 @@ Authorization: Bearer <token>
 1. 即时兜底：有文本 → `truncateTitle(text)`（≤20）；纯图 → `sceneHintTitle(sceneHint)`（`spot_sign`→「景点路牌识别」、`ticket_itinerary`→「门票行程识别」、`food_menu`→「菜单推荐」、其它→「图片咨询」）
 2. 写入用户消息后，若有文本则 **fire-and-forget** 调 `travelService.summarizeTitle`（非流式、不阻塞 SSE）；成功再用 `truncateTitle(summary)` 覆盖
 3. 摘要失败 / 空结果：保留步骤 1 标题；提示词要求「只输出标题、≤20 字、体现目的地/天数/诉求」
+4. **无条件覆盖**：摘要成功时直接 `touchConversation(..., truncateTitle(summary))`，**不检查**期间是否已 `PATCH` 重命名——首轮对话进行中手动改名，仍可能被摘要结果盖掉
 
 #### 逆地理编码 `GET /location/reverse`
 
@@ -474,7 +475,7 @@ Authorization: Bearer <token>
 
 **工具轮 SSE**：出现 `tool_call` 后本轮不再向客户端推正文；确认进入工具调用后会 **清空** `fullText` 再跑工具并流式最终答。客户端可能短暂见过工具前 preamble，但 `done`/落库以工具后文本为准。若 `success === false` 且已有助手文本，仍可能先落库再发 SSE `error`（无 `done`）。
 
-历史送入 LLM：空文本但有附件的消息映射为占位串「`[用户上传了图片]`」。
+历史送入 LLM：空文本但有附件的消息映射为占位串「`[用户上传了图片]`」。**仅本轮** `attachments` 会读盘为 data URL 并作为 Vision 输入；历史即使带图，也只以原文或该占位串进上下文，**不会**再次附上像素。追问旧图细节需重新上传并在本轮 `attachments` 引用。
 
 **`/recommend` 中止语义**：客户端断开同样 abort；`runRecommendStream` 直接 return，**不发 `done` / `error`，也不落库**（与 chat 不同：规划无 partial 持久化）。已推送的 `meta`/`day`/`budget` 仅存在于当次连接。
 
@@ -674,8 +675,8 @@ tags: 故宫,长城,颐和园
 
 - `type: both` 时，标题含「景点|必去」偏 attraction，「攻略|交通|美食|住宿|游玩」偏 guide
 - 检索（`retrieveKnowledge`）：中英 token（汉字串会再切相邻 **bigram**）；传入 `city` 时对「有 `chunk.city` 且与 hint 互不包含」的条目 **硬过滤**（空 `chunk.city` 仍可通过）；`scoreChunk` 打分后 **`score > 0` 才保留**（零分直接丢掉）。system 注入 `topK=3`，工具 `search_*` 用 `topK=4`
-- Agent 侧 `extractCityHint` 硬编码城市：北京 / 上海 / 成都 / 杭州 / 东京 / 西安（按列表顺序取**首次命中**，非用户提及顺序）；未命中则不做城市过滤
-- 新增城市：在该目录加 Markdown → 本地重启；Docker 需更新镜像或挂载覆盖 volume（空 volume 仅首次从 seed 拷贝）；若要让对话自动带城市 hint，还需扩展 `extractCityHint` 列表
+- Agent 侧 `extractCityHint` 硬编码城市：北京 / 上海 / 成都 / 杭州 / 东京 / 西安（按列表顺序取**首次命中**，非用户提及顺序）；**未命中时回落 `location.city`**（含服务端逆地理结果，可能是六城以外或「当前位置」）。hint 非空且与 seed 城市对不上时，有 `chunk.city` 的条目会被硬过滤，system RAG 可能为空；**无定位**则不过滤。`search_*` 工具仍用模型传入的 `city`，与这条自动注入不是同一路径
+- 新增城市：在该目录加 Markdown → 本地重启；Docker 需更新镜像或挂载覆盖 volume（空 volume 仅首次从 seed 拷贝）；同时扩展 `extractCityHint` 列表，否则带定位的对话可能检索不到资料
 
 ## 上下文窗口（Token 预算）
 
@@ -688,6 +689,7 @@ tags: 故宫,长城,颐和园
    - `estimateMessageTokens` = `estimateTokens(content) + estimateTokens(role) + 4`（role / 分隔符粗开销）
 3. **滑动窗口**：从最新消息向前填满输入预算；当前用户消息单独占预算
 4. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）
+5. **不计图片**：预算与 `done.usage` 只估算文本（路由传入的当前 `message`），**不含**本轮 Vision data URL。纯图时当前消息文本预算接近 0，历史可占满窗口，随后再叠加最多 3 张图——多模态长对话勿只按 `estimatedInputTokens` 判断是否超窗
 
 输入预算公式：
 
@@ -782,6 +784,10 @@ volumes:
 | 断连后服务端仍短暂出站逆地理 / 天气 | 预期：软 `reverseGeocode` 与工具 `fetchJson` 均不绑聊天 AbortSignal，最多再耗约 8s；与 LLM abort 独立 |
 | 注册/登录被刷却无限流 | 预期：应用层无通用限流；仅 `/recommend` 映射上游 429；需在网关加限流 |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |
+| 带定位后 RAG 变空、无定位反而有结果 | `extractCityHint` 未命中会回落 `location.city`；非六城 /「当前位置」会硬过滤掉有 `chunk.city` 的 seed |
+| 追问「图上写了什么」答不上 | 历史图只进占位串，不重读 Vision；需本轮重新上传 |
+| 首轮刚改名又被改回 | 预期：`summarizeTitle` 成功后无条件覆盖，不看期间 PATCH |
+| 多图长对话却仍显示估算未超窗 | 预期：预算不计图片 token；勿只信 `estimatedInputTokens` |
 | better-sqlite3 本地编译失败 | 需本机 Python / make / g++；Docker 构建已在 builder 阶段安装 |
 | 数据卷丢库 | 确认挂载了 `/app/data`（含 `chat.db` / `plans.db` / `uploads`） |
 | 只备份了 `.db` 却丢近期写入 | WAL 开启时须一并备份 `*-wal`/`*-shm`，或先 `wal_checkpoint` / 停进程 |

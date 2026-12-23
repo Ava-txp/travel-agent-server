@@ -45,6 +45,8 @@ Dockerfile       # 多阶段构建；entrypoint 首次 seed 知识库
 
 持久化约定（对照 `src/db/*`）：`chat.db` 由 `userStore` / `chatStore` / `uploadStore` 共用；`plans.db` 独立；均开启 `journal_mode=WAL` 与 `foreign_keys=ON`。Docker 把 `/app/data` 挂卷即可一并持久化库与上传。
 
+**路径解析自 `process.cwd()`**：`chat.db` / `plans.db` / `data/uploads` / `data/knowledge`（及评测 JSON）均相对**进程当前工作目录**，不是包目录或 `__dirname`。须在仓库根（或镜像 `WORKDIR /app`）启动；从 `/` 或其它 cwd 跑 `node dist/index.js` 会新建空库、读不到知识库，表现像「数据丢了」。
+
 **连接与部署**：`userStore` / `chatStore` / `uploadStore` 各自 `new Database(chat.db)`（三句柄同库），`planStore` 另开 `plans.db`。WAL 下**单 Node 进程**并发读写没问题；不要多副本 / 多进程挂同一 data 卷一起写，否则易锁冲突或损坏。
 
 **轻量迁移**：无独立 migration 工具。`chatStore` 启动时用 `PRAGMA table_info` 检测缺列并 `ALTER TABLE` 补齐（`conversations.pinned` / `user_id`，`messages.attachments_json` / `scene_hint`）。旧 volume 升级只需拉新镜像并启动进程。
@@ -162,7 +164,7 @@ Vision 模型解析顺序（`initVisionLLM`）：`${MODEL_PROVIDER}_VISION_MODEL
 
 可选：
 
-- `FORCE_TEXT_CHAT_WITH_IMAGES=1`：有图时强制走主模型文本路径（默认把原图交给 Vision 模型流式直答，不绑工具）
+- `FORCE_TEXT_CHAT_WITH_IMAGES=1`：有图时强制走主模型**纯文本**路径——`HumanMessage` 只有文字，**不把 `imageDataUrls` 交给主模型**（像素只可能经场景管线进文字上下文；默认则把原图交给 Vision 流式直答，不绑工具）
 - `ENABLE_SCENE_PIPELINE=1`：有图时先跑 Vision「分类 + 抽取」；默认关闭，直接把原图交给 Vision 模型回答
 - `NOMINATIM_USER_AGENT`：Nominatim 回退请求的 User-Agent（默认 `travel-recommend-h5/1.0`）
 - `VISION_MODEL`：跨 provider 的 Vision 模型名（仅当未设 `${PROVIDER}_VISION_MODEL` 时生效）
@@ -339,7 +341,7 @@ Authorization: Bearer <token>
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
 | `/conversations` PATCH | body 至少含 `title`（string）或 `pinned`（boolean）之一 |
 
-`POST /uploads/image` 成功：`{ status: "ok", data: { id, url, mime, width?, height? } }`，其中 `url` 形如 `/api/travel/uploads/files/<id>`。尺寸解析失败不阻断上传（宽高可缺）。实现为 **multer `memoryStorage`**：整文件先入内存再 `writeFileSync` 落盘——并发大图会抬高 RSS。`GET /uploads/files/:id` 用 `sendFile` 读 `data/uploads`；不存在 → 404 JSON `File not found`。聊天引用附件时只传 `{ id, type: "image" }`，由 `getOwnedUpload` 校验归属——**读文件接口本身不校验 owner**。
+`POST /uploads/image` 成功：`{ status: "ok", data: { id, url, mime, width?, height? } }`，其中 `url` 形如 `/api/travel/uploads/files/<id>`。尺寸解析失败不阻断上传（宽高可缺）。实现为 **multer `memoryStorage`**：整文件先入内存再 `writeFileSync` 落盘——并发大图会抬高 RSS。`GET /uploads/files/:id`：**仅库内无行**时 → 404 JSON `File not found`；有行但磁盘文件缺失时走 `sendFile` → `errorHandler`，多为 **500** `服务异常，请稍后重试`（勿只按 404 查孤儿文件）。聊天引用附件时只传 `{ id, type: "image" }`，由 `getOwnedUpload` 校验归属——**读文件接口本身不校验 owner**。
 
 **无删除上传 API**：`uploadStore` 只有写入/按 id 读取；删会话仅 `DELETE conversations`（消息 `ON DELETE CASCADE`），**不会**删 `uploads` 行或 `data/uploads/*` 文件。磁盘与表会随使用增长，需运维侧按策略清理孤儿文件（或自行补删除接口）。
 
@@ -581,7 +583,8 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 | 上传缺 `file` | 400 | `Missing file field: file` |
 | MIME 非 JPEG/PNG/WebP | 400 | `仅支持 JPEG / PNG / WebP 图片` |
 | 上传 > 5MB | 400 | `图片过大，最大 5MB` |
-| 读上传文件 404 | 404 | `File not found`（无鉴权；长缓存，换内容须换新 id） |
+| 读上传文件：无 DB 行 | 404 | `File not found`（无鉴权；长缓存，换内容须换新 id） |
+| 读上传文件：有行无磁盘文件 | 500 | `服务异常，请稍后重试`（`sendFile` 经 `errorHandler`；volume 恢复后常见） |
 | 认证账号非法 / 密码过短 | 400 | 见上方认证错误表 |
 | 账号冲突 / 登录失败 | 409 / 401 | `该账号已注册` / `账号或密码错误` |
 | 逆地理缺/非法坐标 | 400 | `Missing or invalid query: lat, lon` / `lat/lon out of range` |
@@ -600,7 +603,7 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 - `ticket_itinerary` — 门票 / 行程单
 - `food_menu` — 菜单
 
-默认有图时把原图交给 Vision 模型直答（不绑工具）；设 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才退回主模型文本路径。仅当 `ENABLE_SCENE_PIPELINE=1` 时才走「分类 + 结构化抽取」再注入上下文（`scenes.ts` → `runScenePipeline`）。关闭管线时仍可用 `buildSceneHintContext(sceneHint)` 注入回答大纲。纯图无文字时，用户侧默认填「请结合我上传的图片给出旅游相关建议。」
+默认有图时把原图交给 Vision 模型直答（不绑工具）；设 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才退回主模型文本路径——此时主模型**看不到像素**（`new HumanMessage(userText)`），只吃 RAG / 定位 / 场景文字；勿误读成「关 Vision 但仍把图塞给主模型」。仅当 `ENABLE_SCENE_PIPELINE=1` 时才走「分类 + 结构化抽取」再注入上下文（`scenes.ts` → `runScenePipeline`）。关闭管线时仍可用 `buildSceneHintContext(sceneHint)` 注入回答大纲。纯图无文字时，用户侧默认填「请结合我上传的图片给出旅游相关建议。」
 
 **模型 kwargs（`TravelService`）**：主模型 `initLLM`：`temperature=0.7`，固定 `modelKwargs.enable_thinking = false`。Vision `initVisionLLM`：`temperature=0.2`，**刻意不写** `enable_thinking`——Qwen3-VL 等视觉模型不支持该参数，写入会失败；换 VL 供应商时勿照搬主模型 kwargs。Vision 解析顺序见「快速开始」；未配 VL 时回退主模型名。
 
@@ -639,6 +642,15 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 
 地理编码策略与 HTTP 逆地理互补：正向编码偏 Open-Meteo；逆地理偏 BigDataCloud。外网超时均为 8s。
 
+**出站域名（防火墙 / 空气墙放行）**：
+
+| 用途 | Host |
+|------|------|
+| 逆地理（主） | `api.bigdatacloud.net`（`/data/reverse-geocode-client`） |
+| 逆地理 / 正向地理（回退） | `nominatim.openstreetmap.org`（`/reverse`、`/search`） |
+| 正向地理 / 天气 | `geocoding-api.open-meteo.com`、`api.open-meteo.com` |
+| LLM | `${PROVIDER}_BASE_URL`（默认硅基流动等 OpenAI 兼容端点） |
+
 `dryTools` / `EVAL_DRY_TOOLS=1` 时：`geocodePlace` 对含「北京 / 上海 / 成都 / 杭州 / 东京 / 西安」的查询返回固定坐标，其它查询返回「模拟坐标」；`reverseGeocode` 固定「模拟城市」。评测无网时依赖这些桩，勿把桩坐标当成真实地理结果。
 
 ## 知识库（RAG）
@@ -675,7 +687,7 @@ tags: 故宫,长城,颐和园
 
 - `type: both` 时，标题含「景点|必去」偏 attraction，「攻略|交通|美食|住宿|游玩」偏 guide
 - 检索（`retrieveKnowledge`）：中英 token（汉字串会再切相邻 **bigram**）；传入 `city` 时对「有 `chunk.city` 且与 hint 互不包含」的条目 **硬过滤**（空 `chunk.city` 仍可通过）；`scoreChunk` 打分后 **`score > 0` 才保留**（零分直接丢掉）。system 注入 `topK=3`，工具 `search_*` 用 `topK=4`
-- Agent 侧 `extractCityHint` 硬编码城市：北京 / 上海 / 成都 / 杭州 / 东京 / 西安（按列表顺序取**首次命中**，非用户提及顺序）；**未命中时回落 `location.city`**（含服务端逆地理结果，可能是六城以外或「当前位置」）。hint 非空且与 seed 城市对不上时，有 `chunk.city` 的条目会被硬过滤，system RAG 可能为空；**无定位**则不过滤。`search_*` 工具仍用模型传入的 `city`，与这条自动注入不是同一路径
+- Agent 侧 `extractCityHint` 硬编码城市：北京 / 上海 / 成都 / 杭州 / 东京 / 西安（按列表顺序取**首次命中**，非用户提及顺序）。检索 haystack 是本轮 `message` + **历史 `content` 拼接** + `sceneContext`，不只看本轮——旧轮「北京」仍可能先于本轮「上海」命中，再硬过滤 RAG。**未命中时回落 `location.city`**（含服务端逆地理结果，可能是六城以外或「当前位置」）。hint 非空且与 seed 城市对不上时，有 `chunk.city` 的条目会被硬过滤，system RAG 可能为空；**无定位**则不过滤。`search_*` 工具仍用模型传入的 `city`，与这条自动注入不是同一路径
 - 新增城市：在该目录加 Markdown → 本地重启；Docker 需更新镜像或挂载覆盖 volume（空 volume 仅首次从 seed 拷贝）；同时扩展 `extractCityHint` 列表，否则带定位的对话可能检索不到资料
 
 ## 上下文窗口（Token 预算）
@@ -764,7 +776,10 @@ volumes:
 | 规划 `PARSE_FAILED` | 模型输出非预期 JSON；重试或检查主模型是否适合结构化输出 |
 | 规划中止后无 `done` 且无记录 | 预期：abort 不落库；仅当次已收事件留在客户端 |
 | chat SSE `error` 无限流码 | 预期：chat 只回 `message`；限流码仅 recommend 路径 |
-| 有图却走主模型 / 工具 | 默认 Vision 直答；仅 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才强制文本路径 |
+| 有图却走主模型 / 工具 | 默认 Vision 直答；仅 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才强制文本路径；该模式下主模型收不到像素 |
+| 设了 FORCE_TEXT 仍以为模型能看图 | 预期：主路径只有文字；像素须靠 `ENABLE_SCENE_PIPELINE` 抽成文字，或关掉 FORCE_TEXT 走 Vision |
+| 本地库空 / 知识库读不到 | 确认 cwd 为仓库根（`process.cwd()`→`data/*`）；勿从其它目录直接 `node dist/index.js` |
+| 上传 id 能查到行但打开 500 | 预期：DB 有行、磁盘无文件时不是 404；查 `data/uploads` volume 是否丢文件 |
 | Vision 初始化失败 / 参数拒识 | 勿给 VL 写 `enable_thinking`（主模型才有 `false`）；核对 `*_VISION_MODEL` 为对话型 VL |
 | 有图但像纯文本模型 | 未设 `*_VISION_MODEL`/`VISION_MODEL` 时回退主模型名 |
 | 对话中止后无 `done` | 预期：abort 可落库 partial，流直接结束 |
@@ -785,6 +800,7 @@ volumes:
 | 注册/登录被刷却无限流 | 预期：应用层无通用限流；仅 `/recommend` 映射上游 429；需在网关加限流 |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |
 | 带定位后 RAG 变空、无定位反而有结果 | `extractCityHint` 未命中会回落 `location.city`；非六城 /「当前位置」会硬过滤掉有 `chunk.city` 的 seed |
+| 本轮改城市，RAG 仍按旧城过滤 | 预期：hint 扫描历史+场景文本；列表顺序首次命中可能是旧轮城市名 |
 | 追问「图上写了什么」答不上 | 历史图只进占位串，不重读 Vision；需本轮重新上传 |
 | 首轮刚改名又被改回 | 预期：`summarizeTitle` 成功后无条件覆盖，不看期间 PATCH |
 | 多图长对话却仍显示估算未超窗 | 预期：预算不计图片 token；勿只信 `estimatedInputTokens` |

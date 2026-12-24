@@ -191,6 +191,7 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 - 仍需要可用的主模型配置（`.env` 中 `MODEL_PROVIDER` / API Key 等）
 - `EVAL_DRY_TOOLS`：脚本内 `!== "0"` 即打桩。**`npm run eval` 在脚本串里写死了 `EVAL_DRY_TOOLS=1`**，会覆盖外层 `EVAL_DRY_TOOLS=0 npm run eval`；要打真实工具请直接跑 `EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts`
 - **勿写入服务进程 `.env`**：`TravelAgent` 在路由未传 `dryTools` 时默认读 `process.env.EVAL_DRY_TOOLS === "1"`，会把线上/本地 `/chat` 的天气与地理工具打成桩；评测只在 eval 命令里设该变量即可
+- **勿在生产镜像里跑评测**：Dockerfile 只拷 `src` + `data/knowledge`；运行时无 `evals/`、`scripts/`，且 `npm prune --omit=dev` 去掉 `tsx`。在仓库根、带 `.env` 的开发环境执行；知识库 seed 与评测用例是两条路径
 
 用例字段（`EvalCase`）：
 
@@ -213,9 +214,11 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 | `X-Client-Id`（必填） | 匿名设备标识；缺则 400 |
 | `Authorization: Bearer`（可选） | 合法 JWT 时 `userId` 写入 owner |
 
-查询规则（`chatStore` / `planStore` / `uploadStore`）：**有 `userId` 按用户查；否则按 `clientId` 且 `user_id IS NULL`**。登录/注册若 body 带 `clientId`，会把该匿名会话与规划 `UPDATE` 到正式 `user_id`（返回 `mergedConversations` / `mergedPlans`）。
+查询规则（`chatStore` / `planStore` / `uploadStore`）：**有 `userId` 按用户查；否则按 `clientId` 且 `(user_id IS NULL OR user_id = '')`**。当前写入用 `NULL`；空字符串是兼容旧行。手工查库不要只写 `IS NULL`。登录/注册若 body 带 `clientId`，会把该匿名会话与规划 `UPDATE` 到正式 `user_id`（返回 `mergedConversations` / `mergedPlans`）。
 
-**过期 / 错误 Bearer 的切片后果**：旅行域 `optionalAuth` 对无效 Token **不 401**，`resolveOwner.userId` 变为 `null`，同一 `X-Client-Id` 也会改查「匿名切片」（`user_id IS NULL`）。登录合并后的会话/规划/上传会**看起来像空列表**；新写入则落成匿名行。密钥轮换或 Token 过期时若前端未清会话，易误判为「数据丢了」——先核 `/api/auth/me` 是否仍 200。
+**过期 / 错误 Bearer 的切片后果**：旅行域 `optionalAuth` 对无效 Token **不 401**，`resolveOwner.userId` 变为 `null`，同一 `X-Client-Id` 也会改查「匿名切片」（`user_id IS NULL OR ''`）。登录合并后的会话/规划/上传会**看起来像空列表**；新写入则落成匿名行。密钥轮换或 Token 过期时若前端未清会话，易误判为「数据丢了」——先核 `/api/auth/me` 是否仍 200。
+
+**缺 `Bearer ` 前缀 ≠ 过期 Token**：`readBearer` 只认 `Authorization: Bearer <jwt>`（大小写不敏感）。写成 `Authorization: <jwt>` 等于没带 Token——`/me` 为 **401 `Unauthorized`**（不是 `Invalid or expired token`）；旅行域不 401，按匿名切片读写。可用 `/me` 文案区分「没加 Bearer」和「Token 无效」。
 
 例外：`POST /recommend` 不强制 `X-Client-Id`；有则落库并在 `done` 带 `id`，无则只流式返回不持久化。
 
@@ -334,7 +337,7 @@ Authorization: Bearer <token>
 
 | 接口 | 约束 |
 |------|------|
-| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy `0`**）→ **400 JSON**（尚未进 SSE）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
+| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
 | `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null` |
 | `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图） |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
@@ -418,13 +421,15 @@ Authorization: Bearer <token>
 
 #### 对话请求体 `location`（`POST /chat`）
 
-可选字段；仅当 `lat`/`lon` 均为有限 `number` 时生效，否则整段忽略（不报错）。实现：`routes/travel.ts` → `TravelAgent`。
+可选字段；仅当 `lat`/`lon` 均为有限 JSON **`number`**（`typeof === "number"` 且 `Number.isFinite`）时生效，否则**整段丢弃 `location`（含已填的 `city`）且不报错**。实现：`routes/travel.ts` → `TravelAgent`。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `lat` / `lon` | number | 必填（否则丢弃 `location`） |
+| `lat` / `lon` | number | 必填（否则丢弃整段 `location`） |
 | `accuracy` | number? | 浏览器精度（米）；仅 `typeof === "number"` 时保留（**含 `NaN` / `Infinity`**；与 lat/lon 的 `Number.isFinite` 不同） |
 | `city` / `displayName` | string? | 非空 trim 后注入；可由前端逆地理预填 |
+
+**与逆地理不对称**：`GET /location/reverse` 对 query 做 `Number(lat/lon)`，字符串 `"39.9"` 能成功；`/chat` body 里同样的字符串会静默丢掉定位。表单 / urlencoded / 把 GPS 当字符串塞进 JSON 时，易出现「反查正常、对话无定位」。
 
 服务端软失败路径（`travelAgent.ts`）：若只有坐标、没有 `city`，会再调一次 `reverseGeocode`；失败只 `console.warn`，仍用裸坐标继续对话（天气工具等可凭 lat/lon 工作）。前端反查失败同理——可只传坐标。
 
@@ -464,10 +469,11 @@ Authorization: Bearer <token>
 
 **`/chat` 首包时机（易误判为挂起）**：与 `/recommend` 不同——
 
-1. **开 SSE 之前的落库**：在 `prepareChatContext` / `createStreamResponse` 之前，路由已 `createConversation`（若新会话）并 `addMessage` 写入**用户消息**；首条用户消息还会 `void summarizeTitle(...)` 异步改标题。客户端若在摘要阶段就断开，**用户回合（乃至空会话）仍可能已落库**，标题摘要也可能继续跑完。
-2. **开 SSE 之前的阻塞**：随后 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。
-3. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后场景管线与后续 LLM 流会尊重 `signal` 并 abort，但这次逆地理仍可能再跑满约 8s。
-4. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在摘要或逆地理/管线，再查模型流。
+1. **开 SSE 之前的读盘（有图）**：在落库与 `prepareChatContext` 之前，路由已对最多 3 张附件 `readUploadAsDataUrl`（`readFileSync` + base64，单张 ≤5MB）。大图会堵住事件循环、拉长首字节，并把约数 MB 的 base64 留给随后的 Vision；排查「带图一直转圈」时不要只看摘要 LLM / 逆地理。
+2. **开 SSE 之前的落库**：随后 `createConversation`（若新会话）并 `addMessage` 写入**用户消息**；首条用户消息还会 `void summarizeTitle(...)` 异步改标题。客户端若在摘要阶段就断开，**用户回合（乃至空会话）仍可能已落库**，标题摘要也可能继续跑完。
+3. **开 SSE 之前的阻塞**：再 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。主模型 / Vision **未配置** `timeout` / `maxRetries`（跟 LangChain/SDK 默认）；`summarizeHistory` 亦无业务超时——上游卡住时客户端会一直等首包（可临时 `CONTEXT_ENABLE_SUMMARY=0`）。工具 HTTP 才有 8s 上限，不要用那个数字去套 LLM。
+4. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后场景管线与后续 LLM 流会尊重 `signal` 并 abort，但这次逆地理仍可能再跑满约 8s。
+5. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在读图 / 摘要 / 逆地理/管线，再查模型流。
 
 **无 `TIMEOUT` SSE `code`**：`llmErrors.isTimeoutError` 已实现（识别 408/504 与 timeout 文案），但 **chat / recommend 路由均未调用**；超时通常表现为客户端 abort、外网工具抛错原文，或归入通用 `error.message` / `RATE_LIMITED`，不要期待 `code: "TIMEOUT"`。
 
@@ -593,7 +599,7 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 | PATCH 空标题 | 400 | `Title cannot be empty` |
 | 会话 / 规划不存在 | 404 | `Conversation not found` / `Plan not found` |
 
-归属：登录用户按 `user_id`；匿名按 `client_id` 且 `user_id IS NULL`。登录后引用登录前匿名上传的 id 会 `Invalid attachment`。
+归属：登录用户按 `user_id`；匿名按 `client_id` 且 `(user_id IS NULL OR user_id = '')`。登录后引用登录前匿名上传的 id 会 `Invalid attachment`。
 
 #### 对话场景 Hint 与 Vision 管线
 
@@ -734,7 +740,7 @@ docker run --rm -p 5000:5000 \
   travel-server
 ```
 
-`HEALTHCHECK`：间隔 30s / 超时 5s / 启动宽限 15s / 重试 3，探测 `GET /api/heartbeat`。与前端联调时：H5 镜像的 Nginx 把 `/api/` 反代到主机名 `server:5000`（见 `travel-agent-H5` 的 `nginx.conf`），Compose 中请把本服务命名为 `server`，并为 SSE 关闭缓冲、拉长超时。后端未挂 CORS；浏览器跨域直连会失败，需同源反代。
+`HEALTHCHECK`：间隔 30s / 超时 5s / 启动宽限 15s / 重试 3，探测 `GET /api/heartbeat`（无 JWT、不碰模型）。未设 `JWT_SECRET` 时容器仍可 **healthy**，但注册/登录不可用（启动有 warn）；缺 `MODEL_PROVIDER` / `${PROVIDER}_*` 会在 import 时崩掉、探活失败。不要用 heartbeat 200 判断鉴权或模型已就绪。与前端联调时：H5 镜像的 Nginx 把 `/api/` 反代到主机名 `server:5000`（见 `travel-agent-H5` 的 `nginx.conf`），Compose 中请把本服务命名为 `server`，并为 SSE 关闭缓冲、拉长超时。后端未挂 CORS；浏览器跨域直连会失败，需同源反代。
 
 最小 Compose 示意（服务名必须为 `server`）：
 
@@ -770,8 +776,13 @@ volumes:
 | dryTools 下城市像「模拟城市」/「模拟坐标」 | 预期：无网桩数据；六城有固定坐标，其它 query 走模拟 |
 | 本地 `/chat` 天气/地理像桩、但 `/location/reverse` 正常 | 查服务进程是否误设 `EVAL_DRY_TOOLS=1`（`TravelAgent` 默认读该环境变量）；从 `.env` 去掉后重启 |
 | 上传图可打开但 chat 报 Invalid attachment | `GET /uploads/files/:id` 不校验归属；chat 引用须属当前 owner |
-| `/recommend` 立刻 400 JSON | 缺 `city` / `budget` / `days`（含 `0`），尚未进入 SSE |
-| `/recommend` 已开流但立刻 SSE error（天数/预算） | 缺字段/`0` 才是 400；数值越界发生在 `stage` 之后；`NaN` 不会触发该 SSE error |
+| `/recommend` 立刻 400 JSON | 缺 `city` / `budget` / `days`（含数字 `0`），尚未进入 SSE |
+| `/recommend` 已开流但立刻 SSE error（天数/预算） | 字符串 `"0"` 或数值越界：已过门禁、`stage` 之后才 SSE error；数字 `0` 才是 400；`NaN` 不会触发该 SSE error |
+| 反查正常、对话无定位 | `/chat` 的 `lat`/`lon` 必须是 JSON number；字符串会整段丢弃 `location`（`/location/reverse` 则 `Number()` 能吃字符串） |
+| `/me` 401 `Unauthorized` 但旅行域像匿名 | 常见是 `Authorization` 缺 `Bearer ` 前缀（等于没带 Token）；过期 Token 文案才是 `Invalid or expired token` |
+| 容器 healthy 但登录 500 / 对话不可用 | heartbeat 不验 JWT/模型；查 `JWT_SECRET` 与 `MODEL_PROVIDER` / `${PROVIDER}_*` |
+| 在 Docker 里 `npm run eval` 失败 | 预期：镜像无 `evals/`/`scripts/`/`tsx`；在仓库根开发环境跑 |
+| 带图 `/chat` 首包极慢 | 开 SSE 前已同步 `readFileSync`+base64；大图先堵事件循环，再叠加摘要/Vision |
 | 规划 `RATE_LIMITED` | 上游 LLM 限流；`retryAfter` 缺省 12s，前端倒计时后再试 |
 | 规划 `PARSE_FAILED` | 模型输出非预期 JSON；重试或检查主模型是否适合结构化输出 |
 | 规划中止后无 `done` 且无记录 | 预期：abort 不落库；仅当次已收事件留在客户端 |
@@ -791,7 +802,7 @@ volumes:
 | 规划列表空但刚生成过 | `done` 无 `id`：缺 `X-Client-Id` 或 `persistPlan` 落库异常（看服务端日志） |
 | 会话 PATCH 400 | 确认 body 有 `title` 字符串或 `pinned` 布尔；标题勿全空白 |
 | 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；PATCH 改 `title` / `pinned` 均不刷新 `updated_at` |
-| `/me` 401 `Unauthorized` | 缺 Bearer；`Invalid or expired token` 则密钥变了或已过期 |
+| `/me` 401 文案辨析 | 见上方「缺 Bearer 前缀」行；`Invalid or expired token` 另查密钥轮换 / 过期 |
 | 登录后会话 / 规划突然变空 | Token 过期或 `JWT_SECRET` 变更后旅行域不 401，静默按匿名切片查；核 `/me` 与本地 Token，重新登录后再看 `user_id` 侧数据 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |

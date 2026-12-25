@@ -158,7 +158,7 @@ npm install
 | `SILICONFLOW_MODEL` | 主对话模型 |
 | `SILICONFLOW_VISION_MODEL` | 多模态 / Vision 模型（需支持视觉；见下方解析顺序） |
 | `JWT_SECRET` | JWT 签名密钥（未设置时 auth 路由不可用） |
-| `JWT_EXPIRES_IN` | Token 有效期，默认 `7d` |
+| `JWT_EXPIRES_IN` | Token 有效期，默认 `7d`。**必须带单位**（`s`/`m`/`h`/`d`）；写成 `7` 会被 `jsonwebtoken`/`ms` 当成 **7 毫秒**，签发后立刻过期 |
 
 Vision 模型解析顺序（`initVisionLLM`）：`${MODEL_PROVIDER}_VISION_MODEL` → 通用 `VISION_MODEL` → 回退 `${MODEL_PROVIDER}_MODEL`（未配 VL 时与主模型相同，有图对话会退化）。
 
@@ -229,7 +229,7 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 | `optionalAuth` | 有合法 Bearer 则挂 `req.user`；无效 / 缺省继续匿名（不 401） |
 | `requireAuth` | 缺 Token → `401 Unauthorized`；无效/过期 → `401 Invalid or expired token` |
 
-JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后挂到中间件的 `AuthUser` 仅 `{ id, account }`（无 nickname）。`JWT_EXPIRES_IN` 默认 `7d`。未设 `JWT_SECRET` 时：`signAccessToken` **抛错**（登录/注册不可用）；`verifyAccessToken` 的 `catch` 吞掉 `getJwtSecret` 抛错后返回 `null`（表现为匿名或 `requireAuth` 401，而不是校验路径再抛一次）。旅行域走 `optionalAuth`；仅 `GET /api/auth/me` 强制 `requireAuth`。登录/注册/`/me` 响应里的 `user` 才是完整公开资料 `{ id, account, nickname, createdAt }`——勿把 JWT claims 与 API `user` 混为一谈。
+JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后挂到中间件的 `AuthUser` 仅 `{ id, account }`（无 nickname）。`JWT_EXPIRES_IN` 默认 `7d`，整串原样传给 `jwt.sign({ expiresIn })`——**无单位的纯数字按毫秒计**（`7` → ttl 0，`iat === exp`，随后 `jwt.verify` 立刻 `TokenExpiredError`）。表现：登录/注册仍 200 并返回 Token，但 `/me` 马上 401 `Invalid or expired token`，旅行域按匿名切片读写。未设 `JWT_SECRET` 时：`signAccessToken` **抛错**（登录/注册不可用）；`verifyAccessToken` 的 `catch` 吞掉 `getJwtSecret` 抛错后返回 `null`（表现为匿名或 `requireAuth` 401，而不是校验路径再抛一次）。旅行域走 `optionalAuth`；仅 `GET /api/auth/me` 强制 `requireAuth`。登录/注册/`/me` 响应里的 `user` 才是完整公开资料 `{ id, account, nickname, createdAt }`——勿把 JWT claims 与 API `user` 混为一谈。
 
 应用层**没有**通用限流中间件：注册 / 登录 / 上传 / chat REST 不设 QPS 门槛；仅 `/recommend` 把上游 LLM **429** 映射为 SSE `RATE_LIMITED`（见下文）。需要防刷时靠网关 / 反代，勿以为业务代码已限流。
 
@@ -268,8 +268,8 @@ JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/` | 健康探活文案 |
-| `GET` | `/api/heartbeat` | `{ status, timestamp }` |
+| `GET` | `/` | 纯文本 `Hello World`（**不是**健康检查） |
+| `GET` | `/api/heartbeat` | `{ status, timestamp }`（探活 / Docker `HEALTHCHECK`） |
 
 ### 认证 `/api/auth`
 
@@ -338,7 +338,7 @@ Authorization: Bearer <token>
 | 接口 | 约束 |
 |------|------|
 | `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
-| `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null` |
+| `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
 | `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图） |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
@@ -425,11 +425,20 @@ Authorization: Bearer <token>
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
-| `lat` / `lon` | number | 必填（否则丢弃整段 `location`） |
+| `lat` / `lon` | number | 必填（否则丢弃整段 `location`）；**不做**纬度/经度范围校验 |
 | `accuracy` | number? | 浏览器精度（米）；仅 `typeof === "number"` 时保留（**含 `NaN` / `Infinity`**；与 lat/lon 的 `Number.isFinite` 不同） |
 | `city` / `displayName` | string? | 非空 trim 后注入；可由前端逆地理预填 |
 
-**与逆地理不对称**：`GET /location/reverse` 对 query 做 `Number(lat/lon)`，字符串 `"39.9"` 能成功；`/chat` body 里同样的字符串会静默丢掉定位。表单 / urlencoded / 把 GPS 当字符串塞进 JSON 时，易出现「反查正常、对话无定位」。
+**本轮作用域、不落库**：`conversations` / `messages` 表无 lat/lon/city 列；历史进 LLM 时只映射 `role` + `content`（有附件时空文映射为「`[用户上传了图片]`」）。下一轮「附近天气」若客户端不重传 `location`，服务端按**无定位**对话（可能追问城市），不会从 DB 回放上轮坐标。
+
+**与逆地理不对称**：
+
+| 点 | `/location/reverse` | `/chat` `location` |
+|----|---------------------|-------------------|
+| 数字解析 | query `Number(lat/lon)`，字符串 `"39.9"` 可成功 | 必须 JSON **`number`**；字符串整段丢弃 |
+| 范围 | 越界 → 400 `lat/lon out of range` | **不校验**；`lat: 999` 等有限数字仍进 system prompt，并可能触发软逆地理 / 天气工具 |
+
+表单 / urlencoded / 把 GPS 当字符串塞进 JSON 时，易出现「反查正常、对话无定位」。
 
 服务端软失败路径（`travelAgent.ts`）：若只有坐标、没有 `city`，会再调一次 `reverseGeocode`；失败只 `console.warn`，仍用裸坐标继续对话（天气工具等可凭 lat/lon 工作）。前端反查失败同理——可只传坐标。
 
@@ -611,6 +620,8 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 
 默认有图时把原图交给 Vision 模型直答（不绑工具）；设 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才退回主模型文本路径——此时主模型**看不到像素**（`new HumanMessage(userText)`），只吃 RAG / 定位 / 场景文字；勿误读成「关 Vision 但仍把图塞给主模型」。仅当 `ENABLE_SCENE_PIPELINE=1` 时才走「分类 + 结构化抽取」再注入上下文（`scenes.ts` → `runScenePipeline`）。关闭管线时仍可用 `buildSceneHintContext(sceneHint)` 注入回答大纲。纯图无文字时，用户侧默认填「请结合我上传的图片给出旅游相关建议。」
 
+**`sceneHint` 只在本轮有图时进模型**：`TravelAgent` 仅在 `imageDataUrls.length > 0` 时跑场景管线或 `buildSceneHintContext`。纯文本 `/chat` 即使传合法 `sceneHint`（如 `food_menu`）也不会注入大纲；hint 仍可能写入本条消息的 `scene_hint` 列，但后续轮次从 DB 拉历史时**不回放** `sceneHint`（只映射 `role`/`content`）。
+
 **模型 kwargs（`TravelService`）**：主模型 `initLLM`：`temperature=0.7`，固定 `modelKwargs.enable_thinking = false`。Vision `initVisionLLM`：`temperature=0.2`，**刻意不写** `enable_thinking`——Qwen3-VL 等视觉模型不支持该参数，写入会失败；换 VL 供应商时勿照搬主模型 kwargs。Vision 解析顺序见「快速开始」；未配 VL 时回退主模型名。
 
 **定位进 system prompt**（`buildTravelAgentSystemPrompt`）：有 `location` 时注入城市/坐标，并要求用户说「附近/当前位置」时用坐标调 `get_weather`；无定位时若问当前位置天气再追问城市。
@@ -766,6 +777,11 @@ volumes:
 | 现象 | 排查 |
 |------|------|
 | 注册 / 登录 500 或不可用 | 未设置 `JWT_SECRET`（启动时会打 warn） |
+| 登录 200 但立刻 `/me` 401、旅行域像匿名 | 查 `JWT_EXPIRES_IN`：写成 `7`（无单位）会立刻过期；应如 `7d` / `12h` |
+| `GET /` 当健康检查误判 | 预期：返回 `Hello World`；探活用 `/api/heartbeat`（Docker HEALTHCHECK 亦然） |
+| 第二轮「附近」像没定位 | 预期：`location` 不落库；客户端每轮须重传坐标/城市 |
+| 传了 `sceneHint` 却无场景大纲 | 预期：无附件时 hint 不进模型；历史 `scene_hint` 也不回放 |
+| `/chat` 接受了离谱坐标 | 预期：chat 不做 lat/lon 范围校验；越界校验只在 `/location/reverse` |
 | 注册偶发偏慢 | 预期：`bcrypt.hashSync` 成本因子 10；勿在热路径再提高 rounds |
 | 进程启动即崩、无 listen | `MODEL_PROVIDER` 或 `${PROVIDER}_*` 缺项：`TravelService` 在 import 时构造 |
 | 对话里闪过一段又消失 | 工具轮前 preamble；最终以工具后流式文本 / 落库为准 |

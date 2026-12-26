@@ -124,11 +124,13 @@ flowchart TD
 ```mermaid
 flowchart LR
   A[匿名使用<br/>X-Client-Id] --> B[(会话 / 规划<br/>挂在 clientId)]
-  C[注册或登录<br/>附带 clientId] --> D[签发 JWT]
-  D --> E[merge 匿名会话与规划<br/>归属到 userId]
+  C[注册或登录<br/>附带 clientId] --> E[merge 匿名会话与规划<br/>归属到 userId]
   B --> E
-  E --> F[后续请求<br/>Bearer + X-Client-Id]
+  E --> D[签发 JWT]
+  D --> F[后续请求<br/>Bearer + X-Client-Id]
 ```
+
+顺序与代码一致（`issueAuthResponse`）：**先 merge，再 `signAccessToken`**。缺 `JWT_SECRET` 时签名抛错 → 500，但注册路径上 `createUser` 与（若带了 `clientId`）匿名合并**已经落库**——重试同账号会 409；同设备再看匿名切片会像「会话/规划丢了」。登录路径同理：校验通过后也会先 merge 再签名。
 
 合并范围仅限 **会话**（`mergeAnonymousConversations`）与 **规划**（`mergeAnonymousPlans`）。上传附件不合并：匿名期 `user_id IS NULL` 的图片登录后仍属匿名 owner，续聊引用旧 `attachments[].id` 会 `Invalid attachment`，需重新上传。
 
@@ -356,7 +358,7 @@ Authorization: Bearer <token>
 |------|------|
 | `id` / `title` / `pinned` | 会话标识、标题、是否置顶 |
 | `updatedAt` | 毫秒时间戳 |
-| `preview` | 最近一条消息：非空文本，否则有附件显示 `[图片]`，否则 `""` |
+| `preview` | 最近一条消息：非空文本，否则有附件显示 `[图片]`，否则 `""`；**不截断**（标题有上限，preview 没有）——长回复会让列表 JSON 很大 |
 
 `PATCH /conversations/:id`（`src/routes/travel.ts` + `chatStore`）：
 
@@ -461,7 +463,7 @@ Authorization: Bearer <token>
 | `title` | 派生：`{city}行程规划 · {days}天`（非独立列） |
 | `createdAt` / `updatedAt` | 毫秒时间戳 |
 
-`PlanDetail` = `PlanSummary` + `plan`（`content` JSON 解析后的完整规划对象；解析失败则为 `{}`）。归属规则与会话相同：有 `userId` 按用户，否则 `client_id` 且 `user_id IS NULL`。
+`PlanDetail` = `PlanSummary` + `plan`（`content` JSON 解析后的完整规划对象；解析失败则为 `{}`）。归属规则与会话相同：有 `userId` 按用户，否则 `client_id` 且 `(user_id IS NULL OR user_id = '')`。
 
 #### SSE 约定
 
@@ -776,7 +778,7 @@ volumes:
 
 | 现象 | 排查 |
 |------|------|
-| 注册 / 登录 500 或不可用 | 未设置 `JWT_SECRET`（启动时会打 warn） |
+| 注册 / 登录 500 或不可用 | 未设置 `JWT_SECRET`（启动时会打 warn）；注册已 `createUser`、带 `clientId` 时匿名数据已 merge，再签 Token 才抛——重试同账号 409，匿名侧会像丢数据 |
 | 登录 200 但立刻 `/me` 401、旅行域像匿名 | 查 `JWT_EXPIRES_IN`：写成 `7`（无单位）会立刻过期；应如 `7d` / `12h` |
 | `GET /` 当健康检查误判 | 预期：返回 `Hello World`；探活用 `/api/heartbeat`（Docker HEALTHCHECK 亦然） |
 | 第二轮「附近」像没定位 | 预期：`location` 不落库；客户端每轮须重传坐标/城市 |

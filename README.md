@@ -45,7 +45,7 @@ Dockerfile       # 多阶段构建；entrypoint 首次 seed 知识库
 
 持久化约定（对照 `src/db/*`）：`chat.db` 由 `userStore` / `chatStore` / `uploadStore` 共用；`plans.db` 独立；均开启 `journal_mode=WAL` 与 `foreign_keys=ON`。Docker 把 `/app/data` 挂卷即可一并持久化库与上传。
 
-**路径解析自 `process.cwd()`**：`chat.db` / `plans.db` / `data/uploads` / `data/knowledge`（及评测 JSON）均相对**进程当前工作目录**，不是包目录或 `__dirname`。须在仓库根（或镜像 `WORKDIR /app`）启动；从 `/` 或其它 cwd 跑 `node dist/index.js` 会新建空库、读不到知识库，表现像「数据丢了」。
+**路径解析自 `process.cwd()`**：`chat.db` / `plans.db` / `data/uploads` / `data/knowledge`、评测 JSON，以及 `dotenv` 读取的 `.env`（`import "dotenv/config"`），均相对**进程当前工作目录**，不是包目录或 `__dirname`。须在仓库根（或镜像 `WORKDIR /app`）启动。从其它 cwd 跑时：若环境里也没有模型变量，会在 import `TravelService` 时因缺 `MODEL_PROVIDER` 直接退出；即便手动 export 了模型变量，仍会新建空库、读不到知识库。Docker 用 `--env-file` / Compose `env_file` 注入时不依赖镜像内 `.env`。
 
 **连接与部署**：`userStore` / `chatStore` / `uploadStore` 各自 `new Database(chat.db)`（三句柄同库），`planStore` 另开 `plans.db`。WAL 下**单 Node 进程**并发读写没问题；不要多副本 / 多进程挂同一 data 卷一起写，否则易锁冲突或损坏。
 
@@ -138,9 +138,10 @@ flowchart LR
 
 ### 1. 环境要求
 
-- Node.js 18+（本地）；Docker 镜像为 **Node 20**（`node:20-bookworm-slim`）
+- Node.js **22.14+**（本地）。`better-sqlite3@13` 需要 Node-API 10：Node 18/20 以及 22.0–22.13 在首次 `new Database()`（store import）时会直接段错误（exit 139），没有 JS 堆栈。`@langchain/*` 亦要求 Node 20+
+- Docker 当前 Dockerfile 仍是 `node:20-bookworm-slim`，与锁文件中的 `better-sqlite3@13.0.3` **不兼容**；在改镜像前不要按 Node 20 部署
 - npm
-- 启动前须配齐 `MODEL_PROVIDER` 与 `${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL`：`travelService` 在 **import 时** `new TravelService()`，缺项会抛错，进程到不了 `listen`
+- 启动前须配齐 `MODEL_PROVIDER` 与 `${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL`：`travelService` 在 **import 时** `new TravelService()`，缺项会抛错，进程到不了 `listen`。本地变量默认来自 **cwd 下的 `.env`**
 
 ### 2. 安装与配置
 
@@ -341,7 +342,7 @@ Authorization: Bearer <token>
 |------|------|
 | `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
 | `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
-| `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图） |
+| `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
 | `/conversations` PATCH | body 至少含 `title`（string）或 `pinned`（boolean）之一 |
@@ -380,6 +381,8 @@ Authorization: Bearer <token>
 `DELETE /conversations/:id` 成功：`{ status: "ok" }`。消息表对会话外键 **`ON DELETE CASCADE`**，删会话即清其消息。
 
 **首轮标题时序**（`routes/travel.ts` + `summarizeTitle`）：
+
+**「首轮」= 该会话尚无消息**（`listMessages(...).length === 0`），不是「本次 `/chat` 新建的会话」。`POST /conversations` 得到的空会话，即使用户已 `PATCH` 成自定义标题，第一次 `/chat` 仍会立刻 `touchConversation(..., fallbackTitle)` 覆盖；摘要失败时也不会恢复改名前的标题。要保留空会话上的手动标题，需等首条消息落库后再 `PATCH`，或接受首轮会被重写。
 
 1. 即时兜底：有文本 → `truncateTitle(text)`（≤20）；纯图 → `sceneHintTitle(sceneHint)`（`spot_sign`→「景点路牌识别」、`ticket_itinerary`→「门票行程识别」、`food_menu`→「菜单推荐」、其它→「图片咨询」）
 2. 写入用户消息后，若有文本则 **fire-and-forget** 调 `travelService.summarizeTitle`（非流式、不阻塞 SSE）；成功再用 `truncateTitle(summary)` 覆盖
@@ -597,7 +600,8 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 | `/chat` 无文无图 | 400 | `Missing required field: message or attachments` |
 | 附件非本人 / 不存在 | 400 | `Invalid attachment: <id>`（`getOwnedUpload`） |
 | 附件文件读失败 | 500 | `Failed to read attachment` |
-| 上传缺 `file` | 400 | `Missing file field: file` |
+| 上传缺 `file` | 400 | `Missing file field: file`（仅 multer 成功且无 buffer 时） |
+| 上传字段名不是 `file` / 一次多个文件 | 400 | `Unexpected field` / `Too many files`（multer 原文；发生在 `X-Client-Id` 校验之前） |
 | MIME 非 JPEG/PNG/WebP | 400 | `仅支持 JPEG / PNG / WebP 图片` |
 | 上传 > 5MB | 400 | `图片过大，最大 5MB` |
 | 读上传文件：无 DB 行 | 404 | `File not found`（无鉴权；长缓存，换内容须换新 id） |
@@ -740,7 +744,7 @@ SSE `done.content.usage` 带回估算统计（见上文 chat 事件表）。
 
 ## Docker
 
-本仓库仅含后端镜像（无 `docker-compose.yml`）。多阶段构建：`node:20-bookworm-slim`；运行时 `NODE_ENV=production`，以 root 启动（命名卷属主兼容）。知识库在镜像内作为 `knowledge-seed`；命名卷首次挂载空的 `/app/data/knowledge` 时，`docker-entrypoint.sh` 会拷贝 seed。
+本仓库仅含后端镜像（无 `docker-compose.yml`）。多阶段构建：**当前仍写** `node:20-bookworm-slim`，但锁文件 `better-sqlite3@13.0.3` 要求 Node ≥22——按现 Dockerfile 构建的镜像会在 store import 时 `new Database()` 段错误（exit 139），改镜像前勿按 Node 20 部署。运行时 `NODE_ENV=production`，以 root 启动（命名卷属主兼容）。知识库在镜像内作为 `knowledge-seed`；命名卷首次挂载空的 `/app/data/knowledge` 时，`docker-entrypoint.sh` 会拷贝 seed。
 
 ```bash
 # 构建
@@ -785,7 +789,8 @@ volumes:
 | 传了 `sceneHint` 却无场景大纲 | 预期：无附件时 hint 不进模型；历史 `scene_hint` 也不回放 |
 | `/chat` 接受了离谱坐标 | 预期：chat 不做 lat/lon 范围校验；越界校验只在 `/location/reverse` |
 | 注册偶发偏慢 | 预期：`bcrypt.hashSync` 成本因子 10；勿在热路径再提高 rounds |
-| 进程启动即崩、无 listen | `MODEL_PROVIDER` 或 `${PROVIDER}_*` 缺项：`TravelService` 在 import 时构造 |
+| 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env` |
+| 空会话改名后，发出第一条消息标题又变了 | 预期：首轮看消息数是否为 0；`POST /conversations` 后的第一次 `/chat` 仍会立刻重写标题 |
 | 对话里闪过一段又消失 | 工具轮前 preamble；最终以工具后流式文本 / 落库为准 |
 | 多图分类不准 | `classifyScene` 只看第一张；管线抽取可再看多图 |
 | 登录后合并计数为 0 | body 未带与匿名期相同的 `clientId`；或匿名侧本无会话/规划 |
@@ -807,7 +812,7 @@ volumes:
 | chat SSE `error` 无限流码 | 预期：chat 只回 `message`；限流码仅 recommend 路径 |
 | 有图却走主模型 / 工具 | 默认 Vision 直答；仅 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才强制文本路径；该模式下主模型收不到像素 |
 | 设了 FORCE_TEXT 仍以为模型能看图 | 预期：主路径只有文字；像素须靠 `ENABLE_SCENE_PIPELINE` 抽成文字，或关掉 FORCE_TEXT 走 Vision |
-| 本地库空 / 知识库读不到 | 确认 cwd 为仓库根（`process.cwd()`→`data/*`）；勿从其它目录直接 `node dist/index.js` |
+| 本地库空 / 知识库读不到 / 本地缺模型变量却「明明写了 .env」 | 确认 cwd 为仓库根（`process.cwd()`→`data/*` 与 `.env`）；勿从其它目录直接 `node dist/index.js` |
 | 上传 id 能查到行但打开 500 | 预期：DB 有行、磁盘无文件时不是 404；查 `data/uploads` volume 是否丢文件 |
 | Vision 初始化失败 / 参数拒识 | 勿给 VL 写 `enable_thinking`（主模型才有 `false`）；核对 `*_VISION_MODEL` 为对话型 VL |
 | 有图但像纯文本模型 | 未设 `*_VISION_MODEL`/`VISION_MODEL` 时回退主模型名 |
@@ -831,7 +836,7 @@ volumes:
 | 带定位后 RAG 变空、无定位反而有结果 | `extractCityHint` 未命中会回落 `location.city`；非六城 /「当前位置」会硬过滤掉有 `chunk.city` 的 seed |
 | 本轮改城市，RAG 仍按旧城过滤 | 预期：hint 扫描历史+场景文本；列表顺序首次命中可能是旧轮城市名 |
 | 追问「图上写了什么」答不上 | 历史图只进占位串，不重读 Vision；需本轮重新上传 |
-| 首轮刚改名又被改回 | 预期：`summarizeTitle` 成功后无条件覆盖，不看期间 PATCH |
+| 首轮刚改名又被改回 | 预期：空会话第一次 `/chat` 会立刻用 fallbackTitle 覆盖 PATCH；摘要成功后再无条件覆盖，不看期间 PATCH |
 | 多图长对话却仍显示估算未超窗 | 预期：预算不计图片 token；勿只信 `estimatedInputTokens` |
 | better-sqlite3 本地编译失败 | 需本机 Python / make / g++；Docker 构建已在 builder 阶段安装 |
 | 数据卷丢库 | 确认挂载了 `/app/data`（含 `chat.db` / `plans.db` / `uploads`） |

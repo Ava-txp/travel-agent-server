@@ -167,8 +167,8 @@ Vision 模型解析顺序（`initVisionLLM`）：`${MODEL_PROVIDER}_VISION_MODEL
 
 可选：
 
-- `FORCE_TEXT_CHAT_WITH_IMAGES=1`：有图时强制走主模型**纯文本**路径——`HumanMessage` 只有文字，**不把 `imageDataUrls` 交给主模型**（像素只可能经场景管线进文字上下文；默认则把原图交给 Vision 流式直答，不绑工具）
-- `ENABLE_SCENE_PIPELINE=1`：有图时先跑 Vision「分类 + 抽取」；默认关闭，直接把原图交给 Vision 模型回答
+- `FORCE_TEXT_CHAT_WITH_IMAGES=1`：有图时强制走主模型**纯文本**路径——`HumanMessage` 只有文字，**不把 `imageDataUrls` 交给主模型**（像素只可能经场景管线进文字上下文；默认则把原图交给 Vision 流式直答，不绑工具）。判定为 **`=== "1"`**（与 `EVAL_DRY_TOOLS` 同形）；写成 `true` / `yes` / `1 ` 等会**静默保持默认**（仍走 Vision 直答）
+- `ENABLE_SCENE_PIPELINE=1`：有图时先跑 Vision「分类 + 抽取」；默认关闭，直接把原图交给 Vision 模型回答。同样 **`=== "1"`** 才开启；其它真值写法无效
 - `NOMINATIM_USER_AGENT`：Nominatim 回退请求的 User-Agent（默认 `travel-recommend-h5/1.0`）
 - `VISION_MODEL`：跨 provider 的 Vision 模型名（仅当未设 `${PROVIDER}_VISION_MODEL` 时生效）
 
@@ -219,7 +219,9 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 
 查询规则（`chatStore` / `planStore` / `uploadStore`）：**有 `userId` 按用户查；否则按 `clientId` 且 `(user_id IS NULL OR user_id = '')`**。当前写入用 `NULL`；空字符串是兼容旧行。手工查库不要只写 `IS NULL`。登录/注册若 body 带 `clientId`，会把该匿名会话与规划 `UPDATE` 到正式 `user_id`（返回 `mergedConversations` / `mergedPlans`）。
 
-**过期 / 错误 Bearer 的切片后果**：旅行域 `optionalAuth` 对无效 Token **不 401**，`resolveOwner.userId` 变为 `null`，同一 `X-Client-Id` 也会改查「匿名切片」（`user_id IS NULL OR ''`）。登录合并后的会话/规划/上传会**看起来像空列表**；新写入则落成匿名行。密钥轮换或 Token 过期时若前端未清会话，易误判为「数据丢了」——先核 `/api/auth/me` 是否仍 200。
+**`X-Client-Id` / 登录 `clientId` 是能力，不是证明**：任意非空字符串即可当 owner 键；服务端**不**校验该值是否来自本机、是否与历史请求一致。登录/注册 body 的 `clientId` 合并也**不**对照请求头 `X-Client-Id`、不要求证明曾持有该匿名身份——知道对方匿名 id 就能把其会话/规划 merge 到自己账号。上传 UUID 不透明可防随便猜文件；`clientId` 本身无此类不透明性，勿把它当密钥。
+
+**过期 / 错误 Bearer 的切片后果**：旅行域 `optionalAuth` 对无效 Token **不 401**，`resolveOwner.userId` 变为 `null`，同一 `X-Client-Id` 也会改查「匿名切片」（`user_id IS NULL OR ''`）。登录合并后的会话/规划/上传会**看起来像空列表**；新写入则落成匿名行。密钥轮换或 Token 过期时若前端未清会话，易误判为「数据丢了」——先核 `/api/auth/me` 是否仍 200。**对已打开的登录会话发 `/chat`**：带过期 Bearer + 登录态 `conversationId` 时，匿名切片里找不到该会话 → **HTTP 404 `Conversation not found`**（发生在开 SSE 之前；前端 SSE 路径通常**不会**因此清 Token）。同一切片错位也会让登录态附件 id 变成 `Invalid attachment`。
 
 **缺 `Bearer ` 前缀 ≠ 过期 Token**：`readBearer` 只认 `Authorization: Bearer <jwt>`（大小写不敏感）。写成 `Authorization: <jwt>` 等于没带 Token——`/me` 为 **401 `Unauthorized`**（不是 `Invalid or expired token`）；旅行域不 401，按匿名切片读写。可用 `/me` 文案区分「没加 Bearer」和「Token 无效」。
 
@@ -479,19 +481,20 @@ Authorization: Bearer <token>
 | `Connection` | `keep-alive` | 长连接 |
 | `X-Accel-Buffering` | `no` | 关 nginx 等反代缓冲，保证实时推送 |
 
-另会尽量 `flushHeaders()`，并在每次 `write` 后调用 `res.flush()`（若存在）。**当前未挂 compression 等缓冲中间件**，该调用是防御性的；真正防缓冲靠上面的响应头与反代配置。客户端已断开（`writableEnded` / `destroyed` / 非 `writable`）时不再写入。客户端断开时会 `AbortController.abort()` 取消 LLM。
+另会尽量 `flushHeaders()`，并在每次 `write` 后调用 `res.flush()`（若存在）。**当前未挂 compression 等缓冲中间件**，该调用是防御性的；真正防缓冲靠上面的响应头与反代配置。客户端已断开（`writableEnded` / `destroyed` / 非 `writable`）时不再写入。
 
 **`/chat` 首包时机（易误判为挂起）**：与 `/recommend` 不同——
 
 1. **开 SSE 之前的读盘（有图）**：在落库与 `prepareChatContext` 之前，路由已对最多 3 张附件 `readUploadAsDataUrl`（`readFileSync` + base64，单张 ≤5MB）。大图会堵住事件循环、拉长首字节，并把约数 MB 的 base64 留给随后的 Vision；排查「带图一直转圈」时不要只看摘要 LLM / 逆地理。
 2. **开 SSE 之前的落库**：随后 `createConversation`（若新会话）并 `addMessage` 写入**用户消息**；首条用户消息还会 `void summarizeTitle(...)` 异步改标题。客户端若在摘要阶段就断开，**用户回合（乃至空会话）仍可能已落库**，标题摘要也可能继续跑完。
-3. **开 SSE 之前的阻塞**：再 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController`，断开不会取消摘要调用。主模型 / Vision **未配置** `timeout` / `maxRetries`（跟 LangChain/SDK 默认）；`summarizeHistory` 亦无业务超时——上游卡住时客户端会一直等首包（可临时 `CONTEXT_ENABLE_SUMMARY=0`）。工具 HTTP 才有 8s 上限，不要用那个数字去套 LLM。
-4. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后场景管线与后续 LLM 流会尊重 `signal` 并 abort，但这次逆地理仍可能再跑满约 8s。
-5. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在读图 / 摘要 / 逆地理/管线，再查模型流。
+3. **开 SSE 之前的阻塞**：再 `await prepareChatContext`（默认可触发 `summarizeHistory` 一次非流式 LLM）。长对话且有滑出消息时，**HTTP 响应头都还没发**，客户端/反代可能一直等首字节；此阶段也尚未挂 `AbortController` / `res.on("close")`，断开**不会**取消摘要调用。主模型 / Vision **未配置** `timeout` / `maxRetries`（跟 LangChain/SDK 默认）；`summarizeHistory` 亦无业务超时——上游卡住时客户端会一直等首包（可临时 `CONTEXT_ENABLE_SUMMARY=0`）。工具 HTTP 才有 8s 上限，不要用那个数字去套 LLM。
+4. **开 SSE 之后才挂断连监听**：`createStreamResponse` 与 `res.on("close") → AbortController.abort()` 都在上述读盘 / 落库 / `prepareChatContext` **之后**。若客户端在该窗口内已断开，`close` 往往已经触发过，晚挂的监听**不会再火**；随后仍可能跑完整段 LLM，非空助手回复仍可能 `addMessage`。断连取消 LLM **仅在 SSE 已开、监听已挂上之后**成立；勿把「任意时刻断开都会 abort」当成事实。对比：`/recommend` 一进流就挂 `close`（但仍在首个 `stage` 之后）。
+5. **开 SSE 之后、首个 `chunk` 之前**：`TravelAgent.chat` 仍可能同步做逆地理（无 `city` 时，超时上限 8s）与可选 Vision 场景管线（`ENABLE_SCENE_PIPELINE=1`），期间**不写任何 SSE 事件**。软逆地理调用 **不传** `AbortSignal`（仅工具内 8s fetch 超时）；客户端断开后场景管线与后续 LLM 流会尊重 `signal` 并 abort，但这次逆地理仍可能再跑满约 8s。
+6. **无心跳**：`/recommend` 一进流就发 `stage:generating` 并约每 3s 续发；`/chat` 只有 `chunk` / `done` / `error`，静默等待属预期。排查「对话一直转圈」时先看是否在读图 / 摘要 / 逆地理/管线，再查模型流。
 
 **无 `TIMEOUT` SSE `code`**：`llmErrors.isTimeoutError` 已实现（识别 408/504 与 timeout 文案），但 **chat / recommend 路由均未调用**；超时通常表现为客户端 abort、外网工具抛错原文，或归入通用 `error.message` / `RATE_LIMITED`，不要期待 `code: "TIMEOUT"`。
 
-**`/chat` 中止语义**：客户端断开后，若已有非空助手文本，仍可能 `addMessage` 落库部分回复；响应直接 `end`，**不再发 `done` / `error`**。前端应保留已展示 partial，勿当成协议错误。
+**`/chat` 中止语义**（SSE 已开且 `close` 监听已挂上时）：客户端断开后 abort LLM；若已有非空助手文本，仍可能 `addMessage` 落库部分回复；响应直接 `end`，**不再发 `done` / `error`**。前端应保留已展示 partial，勿当成协议错误。若断开发生在开 SSE 之前，见上条第 4 点——可能既不 abort，又仍落库完整助手回合。
 
 **工具出站 HTTP 也不绑聊天 `AbortSignal`**：`src/agent/tools.ts` 的 `fetchJson`（天气 / 地理编码 / 工具内逆地理）自建 8s `AbortController`，并**覆盖**传入的 `signal`。客户端断连后，若模型已进入工具轮，这些外网请求仍可能再跑满约 8s；与软逆地理同类，勿误判为 LLM 未 abort。
 
@@ -810,15 +813,17 @@ volumes:
 | 规划 `PARSE_FAILED` | 模型输出非预期 JSON；重试或检查主模型是否适合结构化输出 |
 | 规划中止后无 `done` 且无记录 | 预期：abort 不落库；仅当次已收事件留在客户端 |
 | chat SSE `error` 无限流码 | 预期：chat 只回 `message`；限流码仅 recommend 路径 |
-| 有图却走主模型 / 工具 | 默认 Vision 直答；仅 `FORCE_TEXT_CHAT_WITH_IMAGES=1` 才强制文本路径；该模式下主模型收不到像素 |
+| 有图却走主模型 / 工具 | 默认 Vision 直答；仅 `FORCE_TEXT_CHAT_WITH_IMAGES=1`（精确等于字符串 `"1"`）才强制文本路径；该模式下主模型收不到像素 |
+| 设了 FORCE_TEXT / SCENE 却像没生效 | 预期：两旗标均为 `=== "1"`；`true`/`yes`/`on` 静默无效。SCENE 另需可用 Vision 模型 |
 | 设了 FORCE_TEXT 仍以为模型能看图 | 预期：主路径只有文字；像素须靠 `ENABLE_SCENE_PIPELINE` 抽成文字，或关掉 FORCE_TEXT 走 Vision |
 | 本地库空 / 知识库读不到 / 本地缺模型变量却「明明写了 .env」 | 确认 cwd 为仓库根（`process.cwd()`→`data/*` 与 `.env`）；勿从其它目录直接 `node dist/index.js` |
 | 上传 id 能查到行但打开 500 | 预期：DB 有行、磁盘无文件时不是 404；查 `data/uploads` volume 是否丢文件 |
 | Vision 初始化失败 / 参数拒识 | 勿给 VL 写 `enable_thinking`（主模型才有 `false`）；核对 `*_VISION_MODEL` 为对话型 VL |
 | 有图但像纯文本模型 | 未设 `*_VISION_MODEL`/`VISION_MODEL` 时回退主模型名 |
 | 对话中止后无 `done` | 预期：abort 可落库 partial，流直接结束 |
+| 断连很早却仍落了完整助手回复 | 预期：`res.on("close")` 在开 SSE **之后**才挂；读图/落库/`prepareChatContext` 窗口内断开不会 abort，LLM 可能跑完并 `addMessage` |
 | 会话标题一直是截断原文 | `summarizeTitle` 异步失败或空结果；看服务端日志，不影响对话 |
-| 对话无场景抽取 | 默认未开管线；需要时设 `ENABLE_SCENE_PIPELINE=1` 且配置可用的 Vision 模型（`SILICONFLOW_VISION_MODEL`） |
+| 对话无场景抽取 | 默认未开管线；需要时设 `ENABLE_SCENE_PIPELINE=1`（精确 `"1"`）且配置可用的 Vision 模型（`SILICONFLOW_VISION_MODEL`） |
 | 管线分类总回退 unknown | 看 Vision 日志 `[scenes] classifyScene failed`；确认 VL 模型可用且返回 JSON |
 | `/location/reverse` 502 | BigDataCloud 与 Nominatim 均失败；查出站网络 / 超时（8s）；Nominatim 可用 `NOMINATIM_USER_AGENT` |
 | chat 有坐标无城市 | 前端反查失败或未传 `city`；服务端二次逆地理也会 soft-fail，对话仍继续 |
@@ -827,6 +832,8 @@ volumes:
 | 列表排序不符合预期 | 服务端按置顶优先再按 `updated_at`；PATCH 改 `title` / `pinned` 均不刷新 `updated_at` |
 | `/me` 401 文案辨析 | 见上方「缺 Bearer 前缀」行；`Invalid or expired token` 另查密钥轮换 / 过期 |
 | 登录后会话 / 规划突然变空 | Token 过期或 `JWT_SECRET` 变更后旅行域不 401，静默按匿名切片查；核 `/me` 与本地 Token，重新登录后再看 `user_id` 侧数据 |
+| 登录态 `/chat` 突然 404 `Conversation not found` | 过期 Bearer + 登录态 `conversationId`：optionalAuth 变匿名，匿名切片无该会话；发生在开 SSE 前。附件同理会 `Invalid attachment`。SSE 路径通常不清 Token——先核 `/me` |
+| 别人的匿名会话被 merge 到我账号 | 预期：body `clientId` 无持有证明、不对照 `X-Client-Id`；勿把 clientId 当密钥泄露 |
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |
 | 断连后库里多了用户消息 / 空会话 | 预期：用户消息在开 SSE 前已落库；摘要阶段断开不会回滚。可在会话列表清理，或接受「只发未回」记录 |

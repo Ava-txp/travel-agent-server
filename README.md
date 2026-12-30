@@ -285,7 +285,7 @@ JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后
 | `GET` | `/me` | 当前用户（需 Bearer Token） |
 | `POST` | `/logout` | 登出（服务端无状态；客户端丢弃 Token 即可） |
 
-约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写；密码 ≥ 6 位；昵称可选、最长 20（缺省按手机后四位或邮箱前缀生成）；密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
+约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写（`normalizeAccount` 会 **trim**）；密码 ≥ 6 位；**密码不做 trim**——首尾空格计入长度并原样进 `bcrypt.hashSync` / `compareSync`（注册带空格、登录不带 → 401 `账号或密码错误`，与「账号不存在」同文案）。昵称可选、最长 20（缺省按手机后四位或邮箱前缀生成）；密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
 
 `POST /register` / `POST /login` 成功（`issueAuthResponse`，HTTP 200）：
 
@@ -344,7 +344,7 @@ Authorization: Bearer <token>
 |------|------|
 | `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
 | `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
-| `/uploads/image` | JPEG / PNG / WebP；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
+| `/uploads/image` | MIME 白名单是精确的 `image/jpeg` / `image/png` / `image/webp`（`file.mimetype` 小写后 `Set.has`；**不含** `image/jpg`）；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
 | `/conversations` PATCH | body 至少含 `title`（string）或 `pinned`（boolean）之一 |
@@ -496,6 +496,8 @@ Authorization: Bearer <token>
 
 **`/chat` 中止语义**（SSE 已开且 `close` 监听已挂上时）：客户端断开后 abort LLM；若已有非空助手文本，仍可能 `addMessage` 落库部分回复；响应直接 `end`，**不再发 `done` / `error`**。前端应保留已展示 partial，勿当成协议错误。若断开发生在开 SSE 之前，见上条第 4 点——可能既不 abort，又仍落库完整助手回合。
 
+**隐式新建会话的 `conversationId` 只在成功 `done`**：请求未带 `conversationId` 时，开 SSE 前就会 `createConversation` + 写入用户消息；但响应里的新 id **只**出现在成功 `stream.end({ conversationId, ... })`。abort（`res.end()` 无事件）、SSE `error`、或开 SSE 前断开都**不会**回传该 id。客户端应先 `POST /conversations`，或从 `GET /conversations` 找回刚写入的会话；无 id 时盲目重试会再建一条「只发未回」的对话。
+
 **工具出站 HTTP 也不绑聊天 `AbortSignal`**：`src/agent/tools.ts` 的 `fetchJson`（天气 / 地理编码 / 工具内逆地理）自建 8s `AbortController`，并**覆盖**传入的 `signal`。客户端断连后，若模型已进入工具轮，这些外网请求仍可能再跑满约 8s；与软逆地理同类，勿误判为 LLM 未 abort。
 
 **工具轮 SSE**：出现 `tool_call` 后本轮不再向客户端推正文；确认进入工具调用后会 **清空** `fullText` 再跑工具并流式最终答。客户端可能短暂见过工具前 preamble，但 `done`/落库以工具后文本为准。若 `success === false` 且已有助手文本，仍可能先落库再发 SSE `error`（无 `done`）。
@@ -568,7 +570,7 @@ Authorization: Bearer <token>
 
 | 字段 | 说明 |
 |------|------|
-| `success` | `false` 时 SSE 以 `PARSE_FAILED` 结束，消息取 `message` |
+| `success` | 仅当 **`success === false`（布尔）** 时 SSE 以 `PARSE_FAILED` 结束，消息取 `message`；缺字段、`"false"` 字符串、或残缺 `dailyItinerary` 仍可能走 `done`（有 `X-Client-Id` 时还会 `persistPlan`）。前端应以行程完整性为准，勿只信 `success` |
 | `dailyItinerary[].day` | 按 day 号去重；前端 `mergePlanEvent` 按同号覆盖 |
 | `budgetBreakdown` | 五类费用数字；对应 SSE `budget` 事件的 `content` |
 | `id` | 仅持久化后出现在 `done`（有 `X-Client-Id` 时） |
@@ -605,7 +607,7 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 | 附件文件读失败 | 500 | `Failed to read attachment` |
 | 上传缺 `file` | 400 | `Missing file field: file`（仅 multer 成功且无 buffer 时） |
 | 上传字段名不是 `file` / 一次多个文件 | 400 | `Unexpected field` / `Too many files`（multer 原文；发生在 `X-Client-Id` 校验之前） |
-| MIME 非 JPEG/PNG/WebP | 400 | `仅支持 JPEG / PNG / WebP 图片` |
+| MIME 非 `image/jpeg`\|`png`\|`webp`（含 `image/jpg`） | 400 | `仅支持 JPEG / PNG / WebP 图片` |
 | 上传 > 5MB | 400 | `图片过大，最大 5MB` |
 | 读上传文件：无 DB 行 | 404 | `File not found`（无鉴权；长缓存，换内容须换新 id） |
 | 读上传文件：有行无磁盘文件 | 500 | `服务异常，请稍后重试`（`sendFile` 经 `errorHandler`；volume 恢复后常见） |
@@ -726,8 +728,9 @@ tags: 故宫,长城,颐和园
    - 其它（拉丁 / 数字 / 符号）：约 **0.25 token / 字**（≈ 4 chars / token）
    - `estimateMessageTokens` = `estimateTokens(content) + estimateTokens(role) + 4`（role / 分隔符粗开销）
 3. **滑动窗口**：从最新消息向前填满输入预算；当前用户消息单独占预算
-4. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）
-5. **不计图片**：预算与 `done.usage` 只估算文本（路由传入的当前 `message`），**不含**本轮 Vision data URL。纯图时当前消息文本预算接近 0，历史可占满窗口，随后再叠加最多 3 张图——多模态长对话勿只按 `estimatedInputTokens` 判断是否超窗
+4. **当前用户消息不截断**：`currentMessageTokens` 只用于算 `historyBudget`；本轮 `text` **原样**传入 Agent（路由不做截断 / 不因超预算 400）。超长本轮会把 `historyBudget` 压成 0（历史被挤掉甚至全摘要），但仍可能撑爆模型上下文——客户端应自行限制正文长度（JSON body 另有 100kb 上限）
+5. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）
+6. **不计图片**：预算与 `done.usage` 只估算文本（路由传入的当前 `message`），**不含**本轮 Vision data URL。纯图时当前消息文本预算接近 0，历史可占满窗口，随后再叠加最多 3 张图——多模态长对话勿只按 `estimatedInputTokens` 判断是否超窗
 
 输入预算公式：
 
@@ -837,6 +840,11 @@ volumes:
 | 长对话丢早期细节 | 先 40 条候选再 token 滑动；可调大 `CONTEXT_*` 或确认未关摘要（`CONTEXT_ENABLE_SUMMARY`） |
 | `/chat` 长时间无首包 / 无 SSE 事件 | 预期：开流前可能卡在 `prepareChatContext`→`summarizeHistory`；开流后逆地理/场景管线也不发事件，且无 `stage` 心跳（对比 `/recommend`）。可临时 `CONTEXT_ENABLE_SUMMARY=0`，或确认前端已带 `location.city`、未开 `ENABLE_SCENE_PIPELINE` |
 | 断连后库里多了用户消息 / 空会话 | 预期：用户消息在开 SSE 前已落库；摘要阶段断开不会回滚。可在会话列表清理，或接受「只发未回」记录 |
+| 隐式新建 `/chat` abort/error 后重试又多一条会话 | 预期：新 `conversationId` 只在成功 `done`；abort/`error`/开 SSE 前断开不回传 id。先 `POST /conversations` 或从列表找回，勿无 id 盲目重试 |
+| JPEG 上传报「仅支持 JPEG…」 | 预期：白名单是 `image/jpeg` 精确匹配；`image/jpg` 会被拒。核对 `Content-Type` / `file.mimetype` |
+| 登录 401「账号或密码错误」但记得密码 | 核密码是否含首尾空格（密码不 trim；账号会 trim） |
+| 长本轮把历史挤光 / 模型仍超窗 | 预期：当前用户消息不截断，只压 `historyBudget`；客户端限长，勿只靠服务端滑动 |
+| 规划 JSON 无 `success:false` 却像残缺仍 `done` | 预期：仅布尔 `false` 才 `PARSE_FAILED`；缺字段/`"false"` 仍可能落库。前端查 `dailyItinerary` |
 | 断连后服务端仍短暂出站逆地理 / 天气 | 预期：软 `reverseGeocode` 与工具 `fetchJson` 均不绑聊天 AbortSignal，最多再耗约 8s；与 LLM abort 独立 |
 | 注册/登录被刷却无限流 | 预期：应用层无通用限流；仅 `/recommend` 映射上游 429；需在网关加限流 |
 | Docker 知识库为空 | 确认 volume 首次为空从而触发 seed；或手动挂载 `data/knowledge` |

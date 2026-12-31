@@ -155,7 +155,7 @@ npm install
 | 变量 | 说明 |
 |------|------|
 | `PORT` | 服务端口，默认 `5000` |
-| `MODEL_PROVIDER` | 模型提供方前缀，如 `SILICONFLOW` |
+| `MODEL_PROVIDER` | 模型提供方前缀，如 `SILICONFLOW`。**原样**拼 `${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL`：无 `trim`、不折叠大小写；`siliconflow` / `SILICONFLOW `（尾空格）会查错键并在 import 时抛 `Missing LLM config for provider: …`（对比 `JWT_SECRET` 会 trim） |
 | `SILICONFLOW_API_KEY` | API Key |
 | `SILICONFLOW_BASE_URL` | 兼容 OpenAI 的 Base URL |
 | `SILICONFLOW_MODEL` | 主对话模型 |
@@ -342,7 +342,7 @@ Authorization: Bearer <token>
 
 | 接口 | 约束 |
 |------|------|
-| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
+| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。**不做** `Number.isInteger` / `Math.floor`：`days: 3.5`（或 `"3.5"`）落在 1–30 内会开流，提示词写成「3.5天」，落库 `Number(...)` 进 INTEGER 列。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
 | `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
 | `/uploads/image` | MIME 白名单是精确的 `image/jpeg` / `image/png` / `image/webp`（`file.mimetype` 小写后 `Set.has`；**不含** `image/jpg`）；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
@@ -498,6 +498,8 @@ Authorization: Bearer <token>
 
 **隐式新建会话的 `conversationId` 只在成功 `done`**：请求未带 `conversationId` 时，开 SSE 前就会 `createConversation` + 写入用户消息；但响应里的新 id **只**出现在成功 `stream.end({ conversationId, ... })`。abort（`res.end()` 无事件）、SSE `error`、或开 SSE 前断开都**不会**回传该 id。客户端应先 `POST /conversations`，或从 `GET /conversations` 找回刚写入的会话；无 id 时盲目重试会再建一条「只发未回」的对话。
 
+**空串 `conversationId: ""` 当作「未传」**：路由用 `conversationId ? getConversation(...) : null`——空串 falsy，**不会** 404，而是新建会话并写入本轮用户消息（与缺字段同路径）。空白 `" "` 为真值 → 按 id 查找失败 → 404 `Conversation not found`。客户端勿把「清空 id」写成 `""` 还以为是续聊。
+
 **工具出站 HTTP 也不绑聊天 `AbortSignal`**：`src/agent/tools.ts` 的 `fetchJson`（天气 / 地理编码 / 工具内逆地理）自建 8s `AbortController`，并**覆盖**传入的 `signal`。客户端断连后，若模型已进入工具轮，这些外网请求仍可能再跑满约 8s；与软逆地理同类，勿误判为 LLM 未 abort。
 
 **工具轮 SSE**：出现 `tool_call` 后本轮不再向客户端推正文；确认进入工具调用后会 **清空** `fullText` 再跑工具并流式最终答。客户端可能短暂见过工具前 preamble，但 `done`/落库以工具后文本为准。若 `success === false` 且已有助手文本，仍可能先落库再发 SSE `error`（无 `done`）。
@@ -513,9 +515,9 @@ Authorization: Bearer <token>
 | `type` | 含义 |
 |--------|------|
 | `stage` | 心跳 / 阶段，内容多为 `"generating"`（约每 3s） |
-| `meta` | 部分解析出的 `{ city, days, totalBudget }` |
+| `meta` | 部分解析出的 `{ city?, days?, totalBudget? }`；**只发一次**（`sentMeta`）。`extractPlanPartial` 在任一字段先匹配到就推送，后续补齐的天数/预算**不会**再更新 `meta`（常见首包只有 `{ city }`） |
 | `day` | 某一天行程（按 day 号去重推送） |
-| `budget` | 预算拆分（`budgetBreakdown` 对象） |
+| `budget` | 预算拆分（`budgetBreakdown` 对象；闭合后**发一次**） |
 | `done` | 完整规划 JSON；若带了 `X-Client-Id` 会落库并带上 `id` |
 | `error` | 失败；可能含 `code`（`RATE_LIMITED` / `PARSE_FAILED`）与 `retryAfter`（限流缺省 **12** 秒） |
 
@@ -531,7 +533,7 @@ Authorization: Bearer <token>
 
 流结束后用 `extractJsonBlock`（`planJson.ts`）抽完整 JSON：优先 ```json / ``` 围栏，否则贪婪匹配首个 `{...}`。模型若输出多段花括号或夹杂解说，易抽错 → `PARSE_FAILED`；提示词侧宜要求单一 fenced JSON。
 
-增量推送条件（`planPartialParse.ts`）：`day` 须同时具备 `day` 数字与 `morning` / `afternoon` / `evening`（且各段 `spot` 非空）才发出；`budget` 在 `budgetBreakdown` 对象完整闭合后发出一次。
+增量推送条件（`planPartialParse.ts`）：`day` 须同时具备 `day` 数字与 `morning` / `afternoon` / `evening`（且各段 `spot` 非空）才发出；`budget` 在 `budgetBreakdown` 对象完整闭合后发出一次；`meta` 任一 `city`/`days`/`totalBudget` 先到就发，且整场流只发一次——客户端勿用单次 `meta` 当最终天数/预算。
 
 **规划 JSON 字段**（提示词约定：`recommendPrompt.ts`；H5 类型：`TravelPlan`）：
 
@@ -729,7 +731,7 @@ tags: 故宫,长城,颐和园
    - `estimateMessageTokens` = `estimateTokens(content) + estimateTokens(role) + 4`（role / 分隔符粗开销）
 3. **滑动窗口**：从最新消息向前填满输入预算；当前用户消息单独占预算
 4. **当前用户消息不截断**：`currentMessageTokens` 只用于算 `historyBudget`；本轮 `text` **原样**传入 Agent（路由不做截断 / 不因超预算 400）。超长本轮会把 `historyBudget` 压成 0（历史被挤掉甚至全摘要），但仍可能撑爆模型上下文——客户端应自行限制正文长度（JSON body 另有 100kb 上限）
-5. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）
+5. **摘要压缩**（默认开启）：被滑出的旧消息经 `summarizeHistory` 压成 `【早期对话摘要】` 前置；摘要失败则仅滑动窗口。`summarizeHistory` 把旧对话拼成 transcript 后 **截断至 6000 字符**，提示词要求摘要 ≤200 字、不编造；失败返回 `null`。临时规避首包阻塞可设 `CONTEXT_ENABLE_SUMMARY=0`（仅滑动，不再等摘要 LLM）。关闭判定为 **`=== "0"`**：`false` / `off` / `no` / `0 `（尾空格）都会**静默保持开启**
 6. **不计图片**：预算与 `done.usage` 只估算文本（路由传入的当前 `message`），**不含**本轮 Vision data URL。纯图时当前消息文本预算接近 0，历史可占满窗口，随后再叠加最多 3 张图——多模态长对话勿只按 `estimatedInputTokens` 判断是否超窗
 
 输入预算公式：
@@ -744,7 +746,7 @@ historyBudget  = max(0, maxInputTokens - currentMessageTokens)
 | `CONTEXT_MAX_TOKENS` | `32000` | 模型上下文总窗口 |
 | `CONTEXT_RESERVE_RESPONSE` | `2048` | 预留输出 |
 | `CONTEXT_RESERVE_SYSTEM` | `3000` | 预留 system / RAG / 工具 schema |
-| `CONTEXT_ENABLE_SUMMARY` | 开启（设 `0` 关闭） | 是否对滑出消息做 LLM 摘要 |
+| `CONTEXT_ENABLE_SUMMARY` | 开启（仅精确 `"0"` 关闭） | 是否对滑出消息做 LLM 摘要 |
 
 SSE `done.content.usage` 带回估算统计（见上文 chat 事件表）。
 
@@ -795,7 +797,11 @@ volumes:
 | 传了 `sceneHint` 却无场景大纲 | 预期：无附件时 hint 不进模型；历史 `scene_hint` 也不回放 |
 | `/chat` 接受了离谱坐标 | 预期：chat 不做 lat/lon 范围校验；越界校验只在 `/location/reverse` |
 | 注册偶发偏慢 | 预期：`bcrypt.hashSync` 成本因子 10；勿在热路径再提高 rounds |
-| 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env` |
+| 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env`。`MODEL_PROVIDER` 须与变量前缀**逐字一致**（含大小写、无首尾空格） |
+| 设了 `CONTEXT_ENABLE_SUMMARY=false` 仍卡在摘要 | 预期：仅精确 `"0"` 关闭；其它写法静默保持开启 |
+| `/recommend` 接受了 `days: 3.5` | 预期：只做 1–30 范围，不校验整数；提示词与落库都按浮点 `Number` |
+| `/chat` 带了 `conversationId: ""` 却新建会话 | 预期：空串 falsy → 走隐式新建；空白 `" "` 才会 404 |
+| 规划 `meta` 只有 city、没有天数/预算 | 预期：`meta` 整场只发一次，先到的字段先推；完整值看后续 `day`/`budget`/`done` |
 | 空会话改名后，发出第一条消息标题又变了 | 预期：首轮看消息数是否为 0；`POST /conversations` 后的第一次 `/chat` 仍会立刻重写标题 |
 | 对话里闪过一段又消失 | 工具轮前 preamble；最终以工具后流式文本 / 落库为准 |
 | 多图分类不准 | `classifyScene` 只看第一张；管线抽取可再看多图 |

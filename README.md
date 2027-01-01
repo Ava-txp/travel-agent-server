@@ -285,7 +285,7 @@ JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后
 | `GET` | `/me` | 当前用户（需 Bearer Token） |
 | `POST` | `/logout` | 登出（服务端无状态；客户端丢弃 Token 即可） |
 
-约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写（`normalizeAccount` 会 **trim**）；密码 ≥ 6 位；**密码不做 trim**——首尾空格计入长度并原样进 `bcrypt.hashSync` / `compareSync`（注册带空格、登录不带 → 401 `账号或密码错误`，与「账号不存在」同文案）。昵称可选、最长 20（缺省按手机后四位或邮箱前缀生成）；密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
+约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写（`normalizeAccount` 会 **trim**）；密码 ≥ 6 位；**密码不做 trim**——首尾空格计入长度并原样进 `bcrypt.hashSync` / `compareSync`（注册带空格、登录不带 → 401 `账号或密码错误`，与「账号不存在」同文案）。可选 `clientId` **会 trim**：空白串等同未传，不 merge（与密码不 trim、账号会 trim 并列）。昵称可选、最长 20（缺省按手机后四位或邮箱前缀生成）；密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
 
 `POST /register` / `POST /login` 成功（`issueAuthResponse`，HTTP 200）：
 
@@ -342,8 +342,8 @@ Authorization: Bearer <token>
 
 | 接口 | 约束 |
 |------|------|
-| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。**不做** `Number.isInteger` / `Math.floor`：`days: 3.5`（或 `"3.5"`）落在 1–30 内会开流，提示词写成「3.5天」，落库 `Number(...)` 进 INTEGER 列。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
-| `/chat` | `message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
+| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。**不做** `Number.isInteger` / `Math.floor`：`days: 3.5`（或 `"3.5"`）落在 1–30 内会开流，**请求侧** `Number(days)` 进提示词与范围校验；落库为 `Number(parsed.days) \|\| fallback.days`（**模型 JSON 天数优先**，请求值仅作回落——模型回 `3` 时库里是 `3`，不是请求的 `3.5`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
+| `/chat` | `message` 先 **`trim`** 再校验与落库（纯空白视为无文本；有附件时可发，DB `content` 为空串）；`message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
 | `/uploads/image` | MIME 白名单是精确的 `image/jpeg` / `image/png` / `image/webp`（`file.mimetype` 小写后 `Set.has`；**不含** `image/jpg`）；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
@@ -506,6 +506,10 @@ Authorization: Bearer <token>
 
 历史送入 LLM：空文本但有附件的消息映射为占位串「`[用户上传了图片]`」。**仅本轮** `attachments` 会读盘为 data URL 并作为 Vision 输入；历史即使带图，也只以原文或该占位串进上下文，**不会**再次附上像素。追问旧图细节需重新上传并在本轮 `attachments` 引用。
 
+**纯图默认提示只进 LLM**：`travelAgent` 在本轮 `message` 为空且有图时，把「请结合我上传的图片给出旅游相关建议。」注入本轮 `HumanMessage`；路由落库的用户 `content` 仍是 trim 后的空串。`GET /conversations/:id` 靠 attachments / 列表 `preview` 的 `[图片]` 识别纯图回合，不要期望 DB 里出现那句默认文案。
+
+**助手落库条件**：仅 `result.response?.trim()` 非空才 `addMessage`；空成功路径仍可能 SSE `done`（`content` 可为空串），会话详情则看不到助手行。
+
 **`/recommend` 中止语义**：客户端断开同样 abort；`runRecommendStream` 直接 return，**不发 `done` / `error`，也不落库**（与 chat 不同：规划无 partial 持久化）。已推送的 `meta`/`day`/`budget` 仅存在于当次连接。
 
 **错误形状差异**：`/recommend` 的 SSE `error` 可带 `code` / `retryAfter`；`/chat` 的 `error` **只有** `message` 字符串（不含限流码）。规划限流默认 `retryAfter = 12`（上游未给 `Retry-After` 时，见 `llmErrors.readRetryAfterSec`）。
@@ -515,7 +519,7 @@ Authorization: Bearer <token>
 | `type` | 含义 |
 |--------|------|
 | `stage` | 心跳 / 阶段，内容多为 `"generating"`（约每 3s） |
-| `meta` | 部分解析出的 `{ city?, days?, totalBudget? }`；**只发一次**（`sentMeta`）。`extractPlanPartial` 在任一字段先匹配到就推送，后续补齐的天数/预算**不会**再更新 `meta`（常见首包只有 `{ city }`） |
+| `meta` | 部分解析出的 `{ city?, days?, totalBudget? }`；**只发一次**（`sentMeta`）。`extractPlanPartial` 在任一字段先匹配到就推送，后续补齐的天数/预算**不会**再更新 `meta`（常见首包只有 `{ city }`）。`days` / `totalBudget` 用整数正则 `\\d+`：流里出现 `"days": 3.5` / `"totalBudget": 3000.5` 时 meta 会变成 `3` / `3000`，完整浮点以 `done` 为准 |
 | `day` | 某一天行程（按 day 号去重推送） |
 | `budget` | 预算拆分（`budgetBreakdown` 对象；闭合后**发一次**） |
 | `done` | 完整规划 JSON；若带了 `X-Client-Id` 会落库并带上 `id` |
@@ -533,7 +537,7 @@ Authorization: Bearer <token>
 
 流结束后用 `extractJsonBlock`（`planJson.ts`）抽完整 JSON：优先 ```json / ``` 围栏，否则贪婪匹配首个 `{...}`。模型若输出多段花括号或夹杂解说，易抽错 → `PARSE_FAILED`；提示词侧宜要求单一 fenced JSON。
 
-增量推送条件（`planPartialParse.ts`）：`day` 须同时具备 `day` 数字与 `morning` / `afternoon` / `evening`（且各段 `spot` 非空）才发出；`budget` 在 `budgetBreakdown` 对象完整闭合后发出一次；`meta` 任一 `city`/`days`/`totalBudget` 先到就发，且整场流只发一次——客户端勿用单次 `meta` 当最终天数/预算。
+增量推送条件（`planPartialParse.ts`）：`day` 须同时具备 `day` 数字与 `morning` / `afternoon` / `evening`（且各段 `spot` 非空）才发出；`budget` 在 `budgetBreakdown` 对象完整闭合后发出一次；`meta` 任一 `city`/`days`/`totalBudget` 先到就发，且整场流只发一次——客户端勿用单次 `meta` 当最终天数/预算。`meta` 数字字段只吃整数片段，小数会被截断。
 
 **规划 JSON 字段**（提示词约定：`recommendPrompt.ts`；H5 类型：`TravelPlan`）：
 
@@ -743,10 +747,10 @@ historyBudget  = max(0, maxInputTokens - currentMessageTokens)
 
 | 环境变量 | 默认 | 含义 |
 |----------|------|------|
-| `CONTEXT_MAX_TOKENS` | `32000` | 模型上下文总窗口 |
-| `CONTEXT_RESERVE_RESPONSE` | `2048` | 预留输出 |
-| `CONTEXT_RESERVE_SYSTEM` | `3000` | 预留 system / RAG / 工具 schema |
-| `CONTEXT_ENABLE_SUMMARY` | 开启（仅精确 `"0"` 关闭） | 是否对滑出消息做 LLM 摘要 |
+| `CONTEXT_MAX_TOKENS` | `32000` | 模型上下文总窗口；须有限且 `> 0` 才生效，否则静默回落默认（`0`/`-1`/`abc` 不会关预算） |
+| `CONTEXT_RESERVE_RESPONSE` | `2048` | 预留输出；同上，仅有限且 `> 0` 的数生效后 `Math.floor` |
+| `CONTEXT_RESERVE_SYSTEM` | `3000` | 预留 system / RAG / 工具 schema；数值规则同上 |
+| `CONTEXT_ENABLE_SUMMARY` | 开启（仅精确 `"0"` 关闭） | 是否对滑出消息做 LLM 摘要；与数值项不同——布尔式写法不会关闭 |
 
 SSE `done.content.usage` 带回估算统计（见上文 chat 事件表）。
 
@@ -799,9 +803,15 @@ volumes:
 | 注册偶发偏慢 | 预期：`bcrypt.hashSync` 成本因子 10；勿在热路径再提高 rounds |
 | 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env`。`MODEL_PROVIDER` 须与变量前缀**逐字一致**（含大小写、无首尾空格） |
 | 设了 `CONTEXT_ENABLE_SUMMARY=false` 仍卡在摘要 | 预期：仅精确 `"0"` 关闭；其它写法静默保持开启 |
-| `/recommend` 接受了 `days: 3.5` | 预期：只做 1–30 范围，不校验整数；提示词与落库都按浮点 `Number` |
+| `/recommend` 接受了 `days: 3.5` | 预期：只做 1–30 范围，不校验整数；请求侧浮点进提示词；落库 `Number(parsed.days) \|\| fallback.days`（模型天数优先） |
 | `/chat` 带了 `conversationId: ""` 却新建会话 | 预期：空串 falsy → 走隐式新建；空白 `" "` 才会 404 |
 | 规划 `meta` 只有 city、没有天数/预算 | 预期：`meta` 整场只发一次，先到的字段先推；完整值看后续 `day`/`budget`/`done` |
+| `meta.days` / `totalBudget` 比 `done` 少小数 | 预期：增量解析用 `\\d+`，`"days": 3.5` → meta=`3`；以 `done` 为准 |
+| 纯图回合详情里用户 content 为空 | 预期：默认「请结合我上传的图片…」只进 LLM；DB 空串 + attachments / preview `[图片]` |
+| `/chat` 成功 `done` 但详情无助手行 | 预期：仅 trim 非空助手文本才落库；空成功仍可能 `done` |
+| `/chat` 纯空白 message 被拒 | 预期：先 `trim`；无附件时 `"   "` → 400 |
+| 设了 `CONTEXT_MAX_TOKENS=0` 仍按 32000 | 预期：数值项须有限且 `> 0`，否则静默默认；关摘要用 `CONTEXT_ENABLE_SUMMARY=0` |
+| 登录 body `clientId` 全是空格却未合并 | 预期：`clientId` 会 trim，空白等同未传 |
 | 空会话改名后，发出第一条消息标题又变了 | 预期：首轮看消息数是否为 0；`POST /conversations` 后的第一次 `/chat` 仍会立刻重写标题 |
 | 对话里闪过一段又消失 | 工具轮前 preamble；最终以工具后流式文本 / 落库为准 |
 | 多图分类不准 | `classifyScene` 只看第一张；管线抽取可再看多图 |

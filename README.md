@@ -154,16 +154,18 @@ npm install
 
 | 变量 | 说明 |
 |------|------|
-| `PORT` | 服务端口，默认 `5000` |
+| `PORT` | 服务端口；`Number(process.env.PORT) \|\| 5000`。非数字 / `"0"` → 静默回落 `5000`；`5000.5` / 负数等非法端口会在 `app.listen` 抛 `ERR_SOCKET_BAD_PORT`。`HEALTHCHECK` 独立读 `PORT\|\|5000`，坏值可能让探针与真实监听脱节 |
 | `MODEL_PROVIDER` | 模型提供方前缀，如 `SILICONFLOW`。**原样**拼 `${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL`：无 `trim`、不折叠大小写；`siliconflow` / `SILICONFLOW `（尾空格）会查错键并在 import 时抛 `Missing LLM config for provider: …`（对比 `JWT_SECRET` 会 trim） |
-| `SILICONFLOW_API_KEY` | API Key |
-| `SILICONFLOW_BASE_URL` | 兼容 OpenAI 的 Base URL |
-| `SILICONFLOW_MODEL` | 主对话模型 |
-| `SILICONFLOW_VISION_MODEL` | 多模态 / Vision 模型（需支持视觉；见下方解析顺序） |
+| `SILICONFLOW_API_KEY` | API Key（**也不 trim**；见下方） |
+| `SILICONFLOW_BASE_URL` | 兼容 OpenAI 的 Base URL（不 trim） |
+| `SILICONFLOW_MODEL` | 主对话模型（不 trim） |
+| `SILICONFLOW_VISION_MODEL` | 多模态 / Vision 模型（需支持视觉；见下方解析顺序；不 trim） |
 | `JWT_SECRET` | JWT 签名密钥（未设置时 auth 路由不可用） |
 | `JWT_EXPIRES_IN` | Token 有效期，默认 `7d`。**必须带单位**（`s`/`m`/`h`/`d`）；写成 `7` 会被 `jsonwebtoken`/`ms` 当成 **7 毫秒**，签发后立刻过期 |
 
 Vision 模型解析顺序（`initVisionLLM`）：`${MODEL_PROVIDER}_VISION_MODEL` → 通用 `VISION_MODEL` → 回退 `${MODEL_PROVIDER}_MODEL`（未配 VL 时与主模型相同，有图对话会退化）。
+
+**`${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL` / `*_VISION_MODEL` / `VISION_MODEL` 都不 trim**：缺键或空串会在 import 时抛错；但 `"   "` 在 JS 为真值，**能通过** `if (!apiKey \|\| !baseURL \|\| !model)`，进程起来、heartbeat 仍可 200，随后 LLM 调用才失败。空白 `*_VISION_MODEL` 还会挡住回退到 `VISION_MODEL` / 主模型（`\|\|` 链把空格当已配置）。配完 `.env` 先看对话/规划是否真能出字，勿只信探活。
 
 可选：
 
@@ -225,13 +227,13 @@ EVAL_DRY_TOOLS=0 npx tsx scripts/run-eval.ts   # 真实调用工具（需外网�
 
 **缺 `Bearer ` 前缀 ≠ 过期 Token**：`readBearer` 只认 `Authorization: Bearer <jwt>`（大小写不敏感）。写成 `Authorization: <jwt>` 等于没带 Token——`/me` 为 **401 `Unauthorized`**（不是 `Invalid or expired token`）；旅行域不 401，按匿名切片读写。可用 `/me` 文案区分「没加 Bearer」和「Token 无效」。
 
-例外：`POST /recommend` 不强制 `X-Client-Id`；有则落库并在 `done` 带 `id`，无则只流式返回不持久化。
+例外：`POST /recommend` 不强制 `X-Client-Id`；有则落库并在 `done` 带 `id`，无则只流式返回不持久化。请求头经 `?.trim()` 后为空（缺头、或全空白）都当作「无 owner」——**不 400**，流式成功但 `done` 无 `id`。这与其它旅行 REST（`requireClientId` 对空白 trim 后 400）不对称。
 
 ### 鉴权中间件与 JWT
 
 | 中间件 | 行为 |
 |--------|------|
-| `optionalAuth` | 有合法 Bearer 则挂 `req.user`；无效 / 缺省继续匿名（不 401） |
+| `optionalAuth` | 有合法 Bearer 则挂 `req.user`；无效 / 缺省继续匿名（不 401）。**只** `verifyAccessToken`，**不**查库确认用户是否仍存在 |
 | `requireAuth` | 缺 Token → `401 Unauthorized`；无效/过期 → `401 Invalid or expired token` |
 
 JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后挂到中间件的 `AuthUser` 仅 `{ id, account }`（无 nickname）。`JWT_EXPIRES_IN` 默认 `7d`，整串原样传给 `jwt.sign({ expiresIn })`——**无单位的纯数字按毫秒计**（`7` → ttl 0，`iat === exp`，随后 `jwt.verify` 立刻 `TokenExpiredError`）。表现：登录/注册仍 200 并返回 Token，但 `/me` 马上 401 `Invalid or expired token`，旅行域按匿名切片读写。未设 `JWT_SECRET` 时：`signAccessToken` **抛错**（登录/注册不可用）；`verifyAccessToken` 的 `catch` 吞掉 `getJwtSecret` 抛错后返回 `null`（表现为匿名或 `requireAuth` 401，而不是校验路径再抛一次）。旅行域走 `optionalAuth`；仅 `GET /api/auth/me` 强制 `requireAuth`。登录/注册/`/me` 响应里的 `user` 才是完整公开资料 `{ id, account, nickname, createdAt }`——勿把 JWT claims 与 API `user` 混为一谈。
@@ -285,7 +287,7 @@ JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后
 | `GET` | `/me` | 当前用户（需 Bearer Token） |
 | `POST` | `/logout` | 登出（服务端无状态；客户端丢弃 Token 即可） |
 
-约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写（`normalizeAccount` 会 **trim**）；密码 ≥ 6 位；**密码不做 trim**——首尾空格计入长度并原样进 `bcrypt.hashSync` / `compareSync`（注册带空格、登录不带 → 401 `账号或密码错误`，与「账号不存在」同文案）。可选 `clientId` **会 trim**：空白串等同未传，不 merge（与密码不 trim、账号会 trim 并列）。昵称可选、最长 20（缺省按手机后四位或邮箱前缀生成）；密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
+约束：`account` 为大陆手机号（`1` + 10 位）或邮箱；邮箱存小写（`normalizeAccount` 会 **trim**）；密码 ≥ 6 位；**密码不做 trim**——首尾空格计入长度并原样进 `bcrypt.hashSync` / `compareSync`（注册带空格、登录不带 → 401 `账号或密码错误`，与「账号不存在」同文案）。另：**bcryptjs 只吃前 72 UTF-8 字节**——更长密码无 400，超长后缀被静默截断；前 72 字节相同的两串密码会互相通过 `compareSync`（中文按字节计，约 24 个汉字后即撞限）。可选 `clientId` **会 trim**：空白串等同未传，不 merge（与密码不 trim、账号会 trim 并列）。昵称可选、最长 20：超长 **静默** `trim().slice(0, 20)`（**不** 400；按 JS UTF-16 长度切，emoji 可能被劈开）；缺省按手机后四位或邮箱前缀生成。密码哈希为 **bcryptjs、`BCRYPT_ROUNDS = 10`**（`src/routes/auth.ts`）；未设 `JWT_SECRET` 时鉴权路由不可用。Body 解析支持 `application/json` 与 `application/x-www-form-urlencoded`（见 `src/index.ts`）；二者均走 Express/body-parser **默认 `limit: 100kb`**（未在代码里改大）。超限会抛 `PayloadTooLargeError`（HTTP **413**，`expose === true`），由 `errorHandler` 原样回 `{ status:"error", message }`；畸形 JSON 同理多为 **400**。大图上传不走 JSON body（multipart + multer），不受这 100kb 限制。
 
 `POST /register` / `POST /login` 成功（`issueAuthResponse`，HTTP 200）：
 
@@ -313,6 +315,8 @@ JWT（`src/utils/jwt.ts`）：payload 为 `{ sub: userId, account }`；校验后
 | `/me` 用户已删 | 401 | `用户不存在` |
 
 `GET /me` 成功：`{ status: "ok", data: { id, account, nickname, createdAt } }`。`POST /logout`：`{ status: "ok" }`（`optionalAuth`，不强制登录）。
+
+**`/me` 与旅行域对「已删用户」不一致**：`/me` 会 `getPublicUserById` 并在无行时 401；`optionalAuth` **不**做该库查——未过期 JWT 在用户行被手工删掉后，旅行 API 仍按 `req.user.id` 读写直到 Token 过期。排障「`/me` 说用户不存在，但对话/规划还在写」先核用户表与 JWT `sub`。
 
 ### 旅行 `/api/travel`
 
@@ -342,8 +346,8 @@ Authorization: Bearer <token>
 
 | 接口 | 约束 |
 |------|------|
-| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。字符串 `"0"` 在 JS 为真值，**能通过门禁并开 SSE**，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。**不做** `Number.isInteger` / `Math.floor`：`days: 3.5`（或 `"3.5"`）落在 1–30 内会开流，**请求侧** `Number(days)` 进提示词与范围校验；落库为 `Number(parsed.days) \|\| fallback.days`（**模型 JSON 天数优先**，请求值仅作回落——模型回 `3` 时库里是 `3`，不是请求的 `3.5`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
-| `/chat` | `message` 先 **`trim`** 再校验与落库（纯空白视为无文本；有附件时可发，DB `content` 为空串）；`message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
+| `/recommend` | 缺 `city`/`budget`/`days`（**含 falsy 数字 `0`**）→ **400 JSON**（尚未进 SSE）。**纯空白 `city: "   "` 是真值**，过门禁并开 SSE，`String(city)` **不 trim** 进提示词（不是 `Missing required fields`）。字符串 `"0"` 同理能过门禁，随后 `Number("0")===0` 再以 SSE `error` 返回天数/预算文案（与 JSON 数字 `0` 不是同一条错误路径）。通过门禁后 `Number(...)`：`days` 不在 1–30 或 `budget` &lt; 100 → **已开 SSE**（先发 `stage:generating`），再以 SSE `error` 返回文案（无 `code`）。**不做** `Number.isInteger` / `Math.floor`：`days: 3.5`（或 `"3.5"`）落在 1–30 内会开流，**请求侧** `Number(days)` 进提示词与范围校验；落库为 `Number(parsed.days) \|\| fallback.days`（**模型 JSON 天数优先**，请求值仅作回落——模型回 `3` 时库里是 `3`，不是请求的 `3.5`）。非数字真值（如 `"abc"`）变成 `NaN`，范围比较不成立，会继续进模型流 |
+| `/chat` | `message` 仅当 **`typeof === "string"`** 才 `trim`；非字符串（`123` / 对象）当作 `""`（无附件 → 400；有附件 → 纯图回合）。`message` 与 `attachments` 至少其一；附件 **静默** `.slice(0, 3)`，**不去重**——`[idA,idA,idA,idB]` 会丢掉 `idB` 并重复读 `idA` 最多三次；缺 `id`、或 `type` 既非缺省也非 `"image"` 的项丢弃（不因此 400）；**缺 `type` 但有合法 `id` 会保留**；须属当前 owner；未知 `sceneHint` 静默忽略为 `null`；`location` **仅本轮**（不落库）；`lat`/`lon` **不做** [-90,90]/[-180,180] 校验（与 `/location/reverse` 不同） |
 | `/uploads/image` | MIME 白名单是精确的 `image/jpeg` / `image/png` / `image/webp`（`file.mimetype` 小写后 `Set.has`；**不含** `image/jpg`）；单文件 ≤ 5MB；multipart field 名必须为 `file`；`files: 1`（一次一请求一图）。multer 在校验 `X-Client-Id` **之前**执行：字段名不是 `file`、或一次多个文件时，400 的 `message` 多为 multer 原文 `Unexpected field` / `Too many files`（不是 `Missing file field: file`）；缺头但文件本身非法时，也会先报 MIME/体积/字段错误 |
 | `/uploads/files/:id` | **无鉴权**；靠 UUID 不透明；按库内 `mime` 设 `Content-Type`；`Cache-Control: public, max-age=31536000, immutable` |
 | `/location/reverse` | query `lat`/`lon` 须为有限数字；纬度 ∈ [-90,90]，经度 ∈ [-180,180] |
@@ -378,7 +382,7 @@ Authorization: Bearer <token>
 
 说明：首轮自动生成标题走 `truncateTitle` 默认上限 **20** 字；手动重命名上限参数为 **40**（超长落库为 40 字 + `…`）。`POST /conversations` 默认标题为「新对话」，响应不含 `pinned`（恒为未置顶）。
 
-`GET /conversations/:id` 详情（`ConversationDetail`）含 `id` / `title` / `createdAt` / `updatedAt` / `messages[]`（`attachments?` / `sceneHint?`），**不含 `pinned`**。
+`GET /conversations/:id` 详情（`ConversationDetail`）含 `id` / `title` / `createdAt` / `updatedAt` / `messages[]`（`attachments?` / `sceneHint?`），**不含 `pinned`**。`listMessages` **无 `LIMIT`**——整段历史原样返回；`/chat` 的 40 条 / token 窗口只约束送进 LLM 的上下文，**不**裁剪该 REST 载荷（叠加已文档化的未截断 `preview`，长会话列表/详情 JSON 会很大）。
 
 `DELETE /conversations/:id` 成功：`{ status: "ok" }`。消息表对会话外键 **`ON DELETE CASCADE`**，删会话即清其消息。
 
@@ -411,7 +415,7 @@ Authorization: Bearer <token>
 
 | 步骤 | 说明 |
 |------|------|
-| 主路径 | BigDataCloud `reverse-geocode-client`，`localityLanguage=zh` |
+| 主路径 | BigDataCloud `reverse-geocode-client`，仅 `latitude` / `longitude` / `localityLanguage=zh`——**无 API Key、无相关 env**（client 端点）；502 多半是出站/配额/上游，不是缺本地密钥 |
 | 回退 | Nominatim `/reverse`（`zoom=10`，User-Agent 见 `NOMINATIM_USER_AGENT`） |
 | 城市归一 | 去掉「市/地区/特别行政区」后缀；若干繁体字转简体；空则 `"当前位置"` |
 | 超时 | 外网请求统一 `8000ms`（`FETCH_TIMEOUT_MS`） |
@@ -498,7 +502,7 @@ Authorization: Bearer <token>
 
 **隐式新建会话的 `conversationId` 只在成功 `done`**：请求未带 `conversationId` 时，开 SSE 前就会 `createConversation` + 写入用户消息；但响应里的新 id **只**出现在成功 `stream.end({ conversationId, ... })`。abort（`res.end()` 无事件）、SSE `error`、或开 SSE 前断开都**不会**回传该 id。客户端应先 `POST /conversations`，或从 `GET /conversations` 找回刚写入的会话；无 id 时盲目重试会再建一条「只发未回」的对话。
 
-**空串 `conversationId: ""` 当作「未传」**：路由用 `conversationId ? getConversation(...) : null`——空串 falsy，**不会** 404，而是新建会话并写入本轮用户消息（与缺字段同路径）。空白 `" "` 为真值 → 按 id 查找失败 → 404 `Conversation not found`。客户端勿把「清空 id」写成 `""` 还以为是续聊。
+**空串 `conversationId: ""` 当作「未传」**：路由用 `conversationId ? getConversation(...) : null`——空串 falsy，**不会** 404，而是新建会话并写入本轮用户消息（与缺字段同路径）。空白 `" "` 为真值 → 按 id 查找失败 → 404 `Conversation not found`。客户端勿把「清空 id」写成 `""` 还以为是续聊。**非字符串 id 也未校验**：对象 / 布尔等真值会在 `getConversation` 绑参阶段抛错（发生在开 SSE 前、且 `/chat` 是裸 `async` handler）→ 未捕获 rejection / 请求挂起；数字 id 则通常找不到行 → 404。客户端务必传字符串。
 
 **工具出站 HTTP 也不绑聊天 `AbortSignal`**：`src/agent/tools.ts` 的 `fetchJson`（天气 / 地理编码 / 工具内逆地理）自建 8s `AbortController`，并**覆盖**传入的 `signal`。客户端断连后，若模型已进入工具轮，这些外网请求仍可能再跑满约 8s；与软逆地理同类，勿误判为 LLM 未 abort。
 
@@ -659,9 +663,9 @@ H5 当前消费 `conversationId` / `content`，不展示 `usage`；字段仍可�
 |------|----------|
 | `spot_sign` | `placeName` / `placeType` / `visibleText` / `confidence` |
 | `ticket_itinerary` | `kind`（`ticket\|itinerary\|mixed\|unknown`）、`title`、`spots[]`、`startDate`/`endDate`、`visitTime`、`ticketType`、`price`、`orderNo`、`notes[]`、`confidence` |
-| `food_menu` | `items[{name,price?,category?}]`（最多 30）、`avgPriceMin`/`avgPriceMax`、`confidence` |
+| `food_menu` | `items[{name,price?,category?}]`（抽取最多 **30**）、`avgPriceMin`/`avgPriceMax`、`confidence` |
 
-对外上下文中订单号经 `maskOrderNo` 脱敏（只留后 4 位）。菜单场景会用 `parseBudgetFromText` 从用户本轮文字抽「人均 / 两人 / 预算」金额，写入回答大纲。抽取失败返回低置信度空结构，不中断对话。
+对外上下文中订单号经 `maskOrderNo` 脱敏（只留后 4 位）。菜单场景会用 `parseBudgetFromText` 从用户本轮文字抽「人均 / 两人 / 预算」金额，写入回答大纲。抽取失败返回低置信度空结构，不中断对话。**注入 prompt 时菜单只取前 20 项**（`data.items.slice(0, 20)`）——21–30 可能已抽出并打日志，但不会进入 LLM 上下文。
 
 ## Agent 与工具
 
@@ -801,7 +805,16 @@ volumes:
 | 传了 `sceneHint` 却无场景大纲 | 预期：无附件时 hint 不进模型；历史 `scene_hint` 也不回放 |
 | `/chat` 接受了离谱坐标 | 预期：chat 不做 lat/lon 范围校验；越界校验只在 `/location/reverse` |
 | 注册偶发偏慢 | 预期：`bcrypt.hashSync` 成本因子 10；勿在热路径再提高 rounds |
-| 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env`。`MODEL_PROVIDER` 须与变量前缀**逐字一致**（含大小写、无首尾空格） |
+| 进程启动即崩、无 listen | 先看退出码：exit 139 / Segmentation fault → Node 须 ≥22.14（Node 20 镜像或旧 22.x 会在 store import 时 `new Database()` 段错误）；否则查 `MODEL_PROVIDER` / `${PROVIDER}_*` 缺项，以及 cwd 是否找到 `.env`。`MODEL_PROVIDER` 须与变量前缀**逐字一致**（含大小写、无首尾空格）。`PORT=5000.5` / 负数 → `ERR_SOCKET_BAD_PORT`；`PORT=abc` 则静默回落 5000 |
+| heartbeat 200 但对话/规划全失败 | 查 `${PROVIDER}_API_KEY` / `_BASE_URL` / `_MODEL` 是否含首尾空格或整串空白——不 trim，能过启动校验却调不通模型 |
+| `/recommend` 空白城市却开了 SSE | 预期：`"   "` 过门禁；不会 400 `Missing required fields` |
+| `/recommend` 带了空白 `X-Client-Id` 却无 `done.id` | 预期：trim 后空 → 当无 owner，不 400、不落库 |
+| `/me` 401「用户不存在」但旅行 API 仍 200 | 预期：optionalAuth 不查用户行；未过期 JWT 在删号后仍可写旅行域 |
+| 超长密码注册成功、改后缀仍能登 | 预期：bcrypt 72 字节截断；客户端应自限长度 |
+| 昵称超 20 未 400 | 预期：静默 `slice(0, 20)`，响应里已是截断值 |
+| 重复附件 id 导致后图丢失 / Vision 重复图 | 预期：`.slice(0, 3)` 前不去重 |
+| `/chat` `conversationId` 传了对象后请求挂起 | 预期：开 SSE 前绑参抛错 + 裸 async；须传字符串 |
+| 会话详情 JSON 极大 | 预期：`GET /conversations/:id` 全量 messages，无 LIMIT |
 | 设了 `CONTEXT_ENABLE_SUMMARY=false` 仍卡在摘要 | 预期：仅精确 `"0"` 关闭；其它写法静默保持开启 |
 | `/recommend` 接受了 `days: 3.5` | 预期：只做 1–30 范围，不校验整数；请求侧浮点进提示词；落库 `Number(parsed.days) \|\| fallback.days`（模型天数优先） |
 | `/chat` 带了 `conversationId: ""` 却新建会话 | 预期：空串 falsy → 走隐式新建；空白 `" "` 才会 404 |
